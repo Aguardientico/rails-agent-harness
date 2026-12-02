@@ -1,0 +1,9 @@
+require "rails_helper"
+
+RSpec.describe <%= "#{flow_name} flow".inspect %>, type: :system do
+  before { driven_by(:rack_test) }
+
+  it <%= test_name.inspect %> do
+    raise <%= failure_message.inspect %>
+  end
+end

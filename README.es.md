@@ -1,7 +1,7 @@
 # rails_agent_harness
 
-Instala instrucciones, la skill `rails-review` y verificaciones para agentes que
-trabajan en Rails. El único verificador es `bin/agent-check`.
+Instala instrucciones, las skills `rails-review` y `rails-verify` y verificaciones
+para agentes que trabajan en Rails. El único verificador es `bin/agent-check`.
 
 ```sh
 bundle add rails_agent_harness --group development
@@ -12,14 +12,14 @@ bin/agent-check
 
 | Cliente | Nivel instalado |
 |---|---|
-| Claude Code | Instrucciones, skill; guardia antes de editar, lint después y Stop bloqueante |
-| Codex CLI | AGENTS.md, skill; PreToolUse lee parches apply_patch (incluidos movimientos), lint posterior y Stop bloqueante |
-| Copilot VS Code (harness Copilot), CLI y coding agent de GitHub | Instrucciones y skill nativas; preToolUse, postToolUse y agentStop con respuestas JSON propias |
-| Cursor Agent | AGENTS.md y skill; guardia preToolUse, lint diagnóstico tras editar y comprobación completa con un mensaje de continuación en stop |
-| Gemini CLI | GEMINI.md y skill; BeforeTool, AfterTool y AfterAgent con rechazo y realimentación |
-| Cline y Roo Code | Reglas y skill; sin adaptadores de hooks instalados |
-| Amp y Windsurf / Devin Local actual | AGENTS.md y skill compartida; sin adaptadores de hooks instalados |
-| Junie CLI / IDE | Skill en `.junie` y guías en AGENTS.md (actualiza `.junie/AGENTS.md` solo si existe); sin adaptador de hooks |
+| Claude Code | Instrucciones y skills. Guardia antes de editar, control de publicación en `Bash`, lint posterior y `Stop` bloqueante |
+| Codex CLI | AGENTS.md y skills. `PreToolUse` lee parches `apply_patch` (incluidos movimientos) y controla la publicación en `Bash`. Lint posterior y `Stop` bloqueante |
+| Copilot VS Code (harness Copilot), CLI y coding agent de GitHub | Instrucciones y skills nativas. `preToolUse` para archivos y para publicar con `bash` o `powershell`, `postToolUse` y `agentStop` con respuestas JSON propias |
+| Cursor Agent | AGENTS.md y skills. `preToolUse` para archivos y para publicar con `Shell`, lint diagnóstico tras editar y comprobación con un mensaje de continuación en `stop` |
+| Gemini CLI | GEMINI.md y skills. `BeforeTool` para archivos y para publicar con `run_shell_command`, `AfterTool` y `AfterAgent` con rechazo y avisos al agente |
+| Cline y Roo Code | Reglas y skills. Sin adaptadores de hooks instalados |
+| Amp y Windsurf / Devin Local actual | AGENTS.md y skills compartidas. Sin adaptadores de hooks instalados |
+| Junie CLI / IDE | Skills en `.junie` y guías en AGENTS.md (actualiza `.junie/AGENTS.md` solo si existe). Sin adaptador de hooks |
 | JetBrains AI Assistant | Reglas; seleccionar Always en el IDE y comprobar que se adjuntan |
 | Aider | `aider --config .aider.agent-harness.yml`: carga AGENTS.md y ejecuta bin/agent-check como auto-test después de editar |
 
@@ -28,7 +28,7 @@ requiera. Codex exige confianza en sus hooks por separado; el generador no los
 aprueba. Copilot también importa configuraciones de Claude; los comandos generados de
 Claude solo se ejecutan cuando existe CLAUDE_PROJECT_DIR. En VS Code selecciona el harness Copilot: no se instala el formato del
 antiguo agente Local. Inicia los clientes en la raíz de la aplicación Rails.
-Claude conserva la salvedad de CLAUDE.md: si ya existe, importa AGENTS.md desde él.
+Si ya existe `CLAUDE.md`, añade allí la importación de `AGENTS.md`.
 
 El coding agent requiere Ruby, bundle (incluida esta gema de desarrollo), linters
 y base de pruebas preparados en su entorno; configura los
@@ -43,7 +43,8 @@ Las comprobaciones de migraciones son heurísticas y no demuestran que se usó e
 generador. Los hooks permiten terminar tras un reintento para evitar bucles;
 `bin/agent-check` en CI sigue siendo la barrera final.
 
-Hay una sola plantilla de SKILL.md y un manifiesto de clientes fuera de ella.
+Cada skill tiene una plantilla de `SKILL.md` compartida por los clientes. El
+manifiesto de clientes se mantiene aparte.
 El instalador conserva instrucciones propias y mezcla hooks sin eliminar los
 existentes. `--skip-client-hooks` omite los hooks nuevos; `--skip-claude-hooks`
 omite los de Claude; `--skip-skills` omite todas las skills. `--force-client-files` reemplaza skills y la configuración generada de Aider sin
@@ -57,7 +58,79 @@ hasta reconciliarla. JSON inválido o con comentarios se conserva y se informa
 como error. La verificación no demuestra que un cliente haya aprobado/cargado sus
 hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla.
 
+## Verificación de extremo a extremo
+
+1. Usa la skill `rails-verify`. Ejecuta `bin/agent-check review-context` para
+   leer `REVIEW.md` desde la rama base, identificar cambios en los archivos que
+   definen las reglas y responder con evidencia a la lista de comprobación del diff.
+2. Consulta `config/agent_harness_features.yml`, el mapa de flujos de usuario.
+   Si falta un flujo, `bin/rails g agent_harness:flow checkout --as customer --goal "Paga y ve el recibo"`
+   añade la entrada y una prueba de sistema que falla hasta que la completes.
+   Las apps nuevas de Rails 8.1 (desde 8.1.2) ya no traen `test/application_system_test_case.rb`:
+   en una app con Minitest el generador lo crea con `driven_by :rack_test` si
+   falta (si existe, no lo toca). Las pruebas de sistema necesitan la gema `capybara`.
+   Asocia al flujo sus rutas de código y archivos de prueba. Prueba lo que ve el
+   usuario y añade pruebas de propiedades o diferenciales cuando corresponda.
+3. Ejecuta `bin/agent-check verify`. Incluye la comprobación de arranque (`boot`)
+   y las pruebas de los flujos afectados (`flows`). Guarda los resultados y una
+   huella del cambio en `tmp/agent_harness/verification.json`. Verifica en una
+   rama creada desde la base: la evidencia registrada en la propia rama base, o
+   sin encontrarla, no compara nada y el control de publicación la rechaza. Si cambias archivos
+   después, vuelve a verificar antes de crear el commit. `bin/agent-check stamp`
+   genera una línea opcional `Verified-by` para el mensaje del commit.
+4. Los hooks de la tabla controlan `git push` y `gh pr create` (o `gh pr new`),
+   también dentro de una sustitución de comandos o del script que recibe
+   `sh -c`, `bash -c` o `eval`. Requieren un
+   árbol de trabajo limpio y evidencia vigente de una verificación satisfactoria.
+   Solo ven la línea del comando de shell y el checkout actual, no la rama o el
+   remoto que nombra el push; haz el commit antes del push, en otro comando.
+   No detienen a quien publica por otra vía (una herramienta MCP, la interfaz
+   web, un script, un heredoc o un alias de shell). La evidencia es un archivo
+   local sin firma: el control protege frente a agentes que cooperan y no es
+   una barrera de seguridad.
+   Si el control no puede inspeccionar una publicación (configuración rota, `git` que
+   falla, evidencia ilegible o entrada del hook que no puede leer), la deniega e
+   indica el motivo; nunca la deja pasar. Un hook que no llega a arrancar o agota su
+   tiempo sigue la política del cliente, que el harness no puede cambiar: Copilot
+   deniega la herramienta si un hook previo termina con error; otros clientes pueden
+   dejarla pasar. `guards.pull_request.enabled: false` lo desactiva.
+   CI sigue siendo la barrera para fusionar. En Cursor, el control de shell
+   coincide con la página de hooks a la que redirige su URL de documentación,
+   pero no se ha ejecutado en una sesión real: considéralo experimental.
+
+Tras tres rondas fallidas, detente y pide ayuda a una persona. Informa de los
+comandos, sus resultados, los flujos probados y lo que quedó por verificar.
+Corrige la causa de las pruebas intermitentes o retíralas y explica el motivo
+en el commit. `test_hygiene` detecta patrones de `sleep` y reintentos añadidos a
+pruebas, así como las gemas de reintento en `Gemfile`. Evita modificar reglas,
+aserciones, configuración, hooks o CI para que pase el cambio. Si se detecta el
+mismo tipo de fallo dos veces, propón una regla breve y fechada en `REVIEW.md`.
+Revisa la lista cada trimestre o cuando supere unas 20 reglas. Retira las que
+lleven seis meses sin detectar un problema o que ya aplique un verificador.
+
+`brakeman` (si está activado y Brakeman está instalado; si no, se informa como
+omitido con el motivo) se ejecuta cuando
+cambia (o se borra) algo en `app/`, `config/` o `lib/`, el `Gemfile`, `Gemfile.lock`
+o `.ruby-version`, y falla con cualquier aviso de Brakeman, sea cual sea su
+confianza, y con cualquier error de escaneo. Brakeman también evalúa la versión de
+Ruby que declara la app, así que un Ruby vulnerable o sin soporte hace fallar la
+comprobación hasta actualizarlo (usa 3.3.14, 3.4.13, 4.0.10 o posteriores). Los
+avisos aceptados por una persona van en `config/brakeman.ignore`, que
+`review-context` señala como archivo protegido. Una clave desconocida en
+`config/agent_harness.yml` o un `Gemfile.lock` ilegible son errores, no avisos.
+Un hook que no puede hacer su trabajo nunca termina con éxito. En Claude Code,
+`pre-tool-use` y `pre-shell` bloquean la llamada con código 2 y el motivo (entrada
+ilegible, configuración rota, `git` que falla), y `post-tool-use` y `stop` terminan
+con código 1. En Codex, Copilot, Cursor y Gemini, la guardia previa a editar y el
+control de publicación deniegan la llamada en el protocolo del cliente. CI ejecuta
+Rails 8.1 y Rails `main` como trabajos obligatorios; ninguno tiene permitido fallar.
+
+Consulta la [guía de verificación](docs/verification.md).
+
 La suite prueba contratos de entrada/salida documentados y la instalación desde
-la gema empaquetada. No se afirma una certificación con sesiones autenticadas de
+la gema empaquetada. Esa prueba de humo también ejecuta la verificación y las
+pruebas de flujo generadas con Minitest y con RSpec en una app nueva de Rails 8.1. Cada
+verificación de un cambio de flujo debe ejecutar allí RuboCop, Brakeman, tests, boot y flows
+(ninguno omitido) con el código de salida esperado. No se afirma una certificación con sesiones autenticadas de
 todos los clientes. Consulta [fuentes oficiales y límites](docs/agent-clients.md),
 el [README en inglés](README.md) y su configuración detallada.

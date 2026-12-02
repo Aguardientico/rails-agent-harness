@@ -7,19 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
 - Install portable rails-review skills and native hooks for Codex CLI, Copilot
   harness (VS Code and coding agent), Cursor Agent and Gemini CLI alongside Claude.
 - Add Cline, Roo, Amp and JetBrains instruction/skill adapters and an opt-in Aider
   auto-test configuration, a client manifest and installation digest verification.
-
-### Added
-
 - `bin/rails g agent_harness:install` adds `/.claude/settings.local.json` to `.gitignore`
   (also with `--skip-claude-hooks` and `--skip-skills`), keeping existing entries and an
   existing rule for it (`.claude/settings.local.json`, `/.claude/settings.local.json` or
   `**/.claude/settings.local.json`).
+- Install the `rails-verify` skill and verification instructions. Seed `REVIEW.md`
+  and `config/agent_harness_features.yml` when missing.
+- `bin/rails g agent_harness:flow` adds a user flow and a failing system test skeleton
+  for RSpec or Minitest.
+- `bin/agent-check verify` runs the boot and affected flow tests alongside the fast
+  checks, records a fingerprint and reports consecutive failed rounds. `stamp`
+  prints a commit trailer from current passing evidence.
+- `bin/agent-check review-context` reads the base branch's `REVIEW.md`, flags
+  changed review and check configuration files and prints a diff-driven checklist.
+- `test_hygiene` flags sleeps and retries added to tests and retry gems in `Gemfile`.
+- Shell hooks for Claude Code, Codex CLI, Copilot, Cursor and Gemini CLI gate
+  `git push` and `gh pr create` on a clean tree and current passing evidence.
+
+### Changed
+
+- The packaged `clients.json` manifest lists `skill_dirs` and `skills`, with a
+  list of Claude hook entries per event.
+- Re-record the demo transcript with the current generated files and check output.
+
+- **Breaking:** errors, warnings and security findings are no longer dropped in these places.
+  - The `brakeman` check fails on every warning Brakeman reports, whatever its confidence
+    (Weak ones passed before), and on every scan error (errors in unchanged files passed
+    before). It runs Brakeman with its own exit statuses, rejects output that isn't a
+    Brakeman report, and also runs when the `Gemfile`, `.ruby-version` or a deleted file
+    under `app/`, `config/` or `lib/` is the only change.
+  - Unknown keys in `config/agent_harness.yml` are an error (they were warned about and
+    ignored), also for `verify-install`. A `Gemfile.lock` that can't be parsed or lists no gems is an error (it read as "no RuboCop,
+    no Brakeman" and skipped their checks). `review-context` fails when git can't read
+    `REVIEW.md` from the base branch (it read as "no rules"). The install generator fails on
+    an existing config it can't load (it used the default base branch) or an unreadable
+    `Gemfile.lock`, before writing anything else.
+  - Hooks fail closed. The publishing gate denies a `git push` or `gh pr create` it cannot
+    check (broken config, failing git, unreadable hook input); it allowed them before. The
+    pre-edit guards of every client deny, in the client's protocol, a call they cannot
+    check. Claude Code's `pre-tool-use` and `pre-shell` hooks exit 2 in that case, and
+    `post-tool-use` and `stop` exit 1 on input they cannot read (all exited 0). The Copilot
+    gate command no longer ends with `|| true`.
+  - CI: the Rails `main` jobs are required like the rest (no `continue-on-error`), and the
+    package file list is compared with `set -euo pipefail` and `diff`, so a failing `tar` or
+    `git` can't pass as "no difference".
+  - The packaged-gem smoke test requires RuboCop, Brakeman, tests, boot and flows to run in
+    every verify of a flow change and asserts its exit status; it left Brakeman out before. Brakeman
+    8.1.1 reports Ruby 3.3 before 3.3.14, 3.4 before 3.4.13 and 4.0 before 4.0.10 as
+    vulnerable, so the smoke needs a patched Ruby.
+  - Standard lints the demo's base and good scenarios and the dummy schema; only the demo's
+    deliberately bad change stays out.
 
 ### Fixed
+
+- `bin/rails g agent_harness:flow` works in new Rails 8.1 Minitest apps, which since 8.1.2 no
+  longer come with `test/application_system_test_case.rb`: the generator creates it with
+  `driven_by :rack_test` when missing, so the skeleton fails on its own message, not with
+  `LoadError`. It stops when `Gemfile.lock` has no `capybara` or an RSpec app has no
+  `spec/rails_helper.rb`, and keeps the commas of brace globs in `--paths`. The smoke test now
+  runs the generated Minitest and RSpec flow tests in a fresh Rails 8.1 app, and CI runs it on
+  Rails 8.1 and Rails main.
+- The publishing gate also catches `gh pr new`, the script passed to `sh -c`, `bash -c` or
+  `eval`, and command substitutions, including those inside double quotes.
+- `test_hygiene` tokenizes Ruby, so strings, heredocs and comments never count, and `retry:`
+  only counts as RSpec example or group metadata (`sidekiq_options retry: 5` is fine).
+- `boot` and `flows` also run when a path only changed type (a file replaced by a symlink).
+- `failed_rounds_by_branch` keeps only the running streaks of branches that still exist.
+- `Runner.new` runs the fast checks by default; `boot` and `flows` stay verify-only.
 
 - Resolve Codex hook commands from the git root and patch paths from the session
   directory; use Gemini's project root for its hook commands. Emit explicit Cursor

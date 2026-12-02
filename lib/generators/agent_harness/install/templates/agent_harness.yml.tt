@@ -14,7 +14,7 @@ checks:
     enabled: <%= profile.rubocop? %>
     # Command to run instead of the auto-detected one (null = auto-detect).
     command: null
-  # Brakeman security scan (High/Medium confidence warnings fail).
+  # Brakeman security scan (every warning and every scan error fails).
   brakeman:
     enabled: <%= profile.brakeman? %>
     command: null
@@ -22,6 +22,18 @@ checks:
   tests:
     enabled: <%= profile.test_framework != :none %>
     # null = auto-detect (bundle exec rspec or bin/rails test).
+    command: null
+  # Rejects sleep and retries added to tests (fix flaky tests at the root cause).
+  test_hygiene:
+    enabled: true
+  # Only in bin/agent-check verify: boots the app with eager loading (bin/rails zeitwerk:check).
+  boot:
+    enabled: <%= app_file?("bin/rails") %>
+    command: null
+  # Only in bin/agent-check verify: the tests of the flows in config/agent_harness_features.yml
+  # that the change touches. null = the same command as the tests check.
+  flows:
+    enabled: <%= profile.test_framework != :none %>
     command: null
 
 # Guards that stop agents from bypassing Rails' schema workflow.
@@ -31,4 +43,8 @@ guards:
     enabled: true
   # Block hand edits to db/schema.rb and db/structure.sql.
   schema:
+    enabled: true
+  # Block git push and gh pr create in agent hooks until bin/agent-check verify passed on the
+  # committed change.
+  pull_request:
     enabled: true

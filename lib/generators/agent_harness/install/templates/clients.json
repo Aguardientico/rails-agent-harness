@@ -1,13 +1,17 @@
 {
   "version": 1,
+  "skill_dirs": [
+    ".claude/skills",
+    ".agents/skills",
+    ".github/skills",
+    ".cursor/skills",
+    ".gemini/skills",
+    ".cline/skills",
+    ".junie/skills"
+  ],
   "skills": [
-    ".claude/skills/rails-review/SKILL.md",
-    ".agents/skills/rails-review/SKILL.md",
-    ".github/skills/rails-review/SKILL.md",
-    ".cursor/skills/rails-review/SKILL.md",
-    ".gemini/skills/rails-review/SKILL.md",
-    ".cline/skills/rails-review/SKILL.md",
-    ".junie/skills/rails-review/SKILL.md"
+    "rails-review",
+    "rails-verify"
   ],
   "instructions": [
     ".github/copilot-instructions.md",
@@ -31,6 +35,16 @@
                 }
               ],
               "matcher": "^(apply_patch|Edit|Write)$"
+            },
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "\"$(git rev-parse --show-toplevel)/bin/agent-check\" client-hook codex gate",
+                  "timeout": 30
+                }
+              ],
+              "matcher": "^Bash$"
             }
           ],
           "PostToolUse": [
@@ -68,6 +82,11 @@
               "type": "command",
               "bash": "./bin/agent-check client-hook copilot pre",
               "timeoutSec": 60
+            },
+            {
+              "type": "command",
+              "bash": "./bin/agent-check client-hook copilot gate",
+              "timeoutSec": 30
             }
           ],
           "postToolUse": [
@@ -97,6 +116,11 @@
               "command": "./bin/agent-check client-hook cursor pre",
               "timeout": 60,
               "matcher": "^(Write|Delete)$"
+            },
+            {
+              "command": "./bin/agent-check client-hook cursor gate",
+              "timeout": 30,
+              "matcher": "^Shell$"
             }
           ],
           "afterFileEdit": [
@@ -129,6 +153,16 @@
                 }
               ],
               "matcher": "^(write_file|replace)$"
+            },
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "\"${GEMINI_PROJECT_DIR}/bin/agent-check\" client-hook gemini gate",
+                  "timeout": 30000
+                }
+              ],
+              "matcher": "^run_shell_command$"
             }
           ],
           "AfterTool": [
@@ -162,35 +196,51 @@
     ".aider.agent-harness.yml": "read: [AGENTS.md]\nauto-test: true\nauto-lint: false\ntest-cmd: bin/agent-check\n"
   },
   "claude_hooks": {
-    "PreToolUse": {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-tool-use ; fi",
-          "timeout": 10
-        }
-      ],
-      "matcher": "Edit|Write"
-    },
-    "PostToolUse": {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook post-tool-use ; fi",
-          "timeout": 60
-        }
-      ],
-      "matcher": "Edit|Write"
-    },
-    "Stop": {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook stop ; fi",
-          "timeout": 300
-        }
-      ]
-    }
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-tool-use ; fi",
+            "timeout": 10
+          }
+        ],
+        "matcher": "Edit|Write"
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-shell ; fi",
+            "timeout": 30
+          }
+        ],
+        "matcher": "Bash"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook post-tool-use ; fi",
+            "timeout": 60
+          }
+        ],
+        "matcher": "Edit|Write"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook stop ; fi",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
   },
   "optional_instructions": [
     ".junie/AGENTS.md"

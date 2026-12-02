@@ -139,7 +139,8 @@ RSpec.describe RailsAgentHarness::CLI do
 
     it "prints help and the version" do
       expect(run_cli("--help")).to eq(0)
-      expect(stdout.string).to include("Usage: bin/agent-check [options]", "--only CHECKS", "hook pre-tool-use|post-tool-use|stop")
+      expect(stdout.string).to include("Usage: bin/agent-check [options]", "--only CHECKS", "hook pre-tool-use|pre-shell|post-tool-use|stop",
+        "bin/agent-check verify [--base BRANCH]", "bin/agent-check stamp", "bin/agent-check review-context", "client-hook CLIENT pre|gate|post|stop")
 
       expect(run_cli("--version")).to eq(0)
       expect(stdout.string).to eq("agent-check #{RailsAgentHarness::VERSION}\n")
@@ -200,20 +201,22 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(calls).to eq([["rubocop", %w[app/models/post.rb]]])
     end
 
-    it "ignores files outside the project, missing files and bad input with exit 0" do
+    it "exits 0 for files outside the project and missing files" do
       expect(run_cli("hook", "post-tool-use", stdin: payload("/etc/hosts"))).to eq(0)
-      expect(stderr.string).to include("/etc/hosts is outside the project; skipping")
-
       expect(run_cli("hook", "post-tool-use", stdin: payload(File.join(root, "gone.rb")))).to eq(0)
+      expect(calls).to be_empty
+    end
 
-      expect(run_cli("hook", "post-tool-use", stdin: "not json")).to eq(0)
-      expect(stderr.string).to include("invalid hook input JSON")
+    it "exits 1 with the reason on input it cannot read" do
+      expect(run_cli("hook", "post-tool-use", stdin: "not json")).to eq(1)
+      expect(stderr.string).to include("invalid hook input JSON", "post-tool-use hook failed")
 
-      expect(run_cli("hook", "post-tool-use", stdin: "")).to eq(0)
-      expect(run_cli("hook", "post-tool-use", stdin: "[]")).to eq(0)
-      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => {}))).to eq(0)
+      expect(run_cli("hook", "post-tool-use", stdin: "")).to eq(1)
+      expect(run_cli("hook", "post-tool-use", stdin: "[]")).to eq(1)
+      expect(stderr.string).to include("hook input is not a JSON object")
+      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => {}))).to eq(1)
       expect(stderr.string).to include("no tool_input.file_path")
-      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => "bad"))).to eq(0)
+      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => "bad"))).to eq(1)
       expect(stderr.string).to include("no tool_input.file_path")
       expect(calls).to be_empty
     end
@@ -249,8 +252,9 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(calls).to be_empty
     end
 
-    it "exits 0 on invalid input" do
-      expect(run_cli("hook", "stop", stdin: "{")).to eq(0)
+    it "exits 1 with the reason on invalid input" do
+      expect(run_cli("hook", "stop", stdin: "{")).to eq(1)
+      expect(stderr.string).to include("invalid hook input JSON", "stop hook failed")
       expect(calls).to be_empty
     end
   end
@@ -275,12 +279,25 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(run_cli("hook", "pre-tool-use", stdin: JSON.generate("tool_name" => "Bash", "tool_input" => {"command" => "bin/rails g migration X"}))).to eq(0)
     end
 
-    it "exits 0 with a warning on bad input, and 1 on internal errors" do
-      expect(run_cli("hook", "pre-tool-use", stdin: "nope")).to eq(0)
-      expect(stderr.string).to include("invalid hook input JSON")
+    it "blocks the call (exit 2) with the reason when the guard cannot run" do
+      expect(run_cli("hook", "pre-tool-use", stdin: "nope")).to eq(2)
+      expect(stderr.string).to include("invalid hook input JSON", "blocked because the pre-tool-use guard could not run")
+
+      expect(run_cli("hook", "pre-tool-use", stdin: "nope SECRET")).to eq(2)
+      expect(stderr.string).not_to include("SECRET")
+
+      expect(run_cli("hook", "pre-tool-use", stdin: JSON.generate("tool_input" => {"file_path" => "db/schema.rb"}))).to eq(2)
+      expect(stderr.string).to include("no tool_name in hook input")
+
+      ["", nil, 3].each do |path|
+        expect(run_cli("hook", "pre-tool-use", stdin: payload("Write", path))).to eq(2)
+        expect(stderr.string).to include("blocked because the pre-tool-use guard could not run (no tool_input.file_path in hook input)")
+      end
 
       allow(RailsAgentHarness::Configuration).to receive(:load).and_raise(RailsAgentHarness::ConfigurationError, "bad config")
-      expect(run_cli("hook", "pre-tool-use", stdin: payload("Edit", "db/schema.rb"))).to eq(1)
+      expect(run_cli("hook", "pre-tool-use", stdin: payload("Edit", "app/models/post.rb"))).to eq(2)
+      expect(stderr.string).to include("blocked because the pre-tool-use guard could not run (RailsAgentHarness::ConfigurationError: bad config)")
+      expect(run_cli("hook", "pre-tool-use", stdin: payload("Read", "app/models/post.rb"))).to eq(0)
     end
 
     it "honors guards disabled in config" do
@@ -337,6 +354,141 @@ RSpec.describe RailsAgentHarness::CLI do
     it "checks changed files with non-ASCII names on stop" do
       expect(run_hook("stop", {"stop_hook_active" => false})).to eq(0), stderr.string
       expect(calls.first).to eq(["rubocop", %w[app/models/café.rb config/application.rb]])
+    end
+  end
+
+  describe "verify" do
+    def slow_check(name, status)
+      fake_check(name, status).tap { |klass| klass.verify_only! }
+    end
+
+    before do
+      touch(root, ".gitignore", "/tmp/\n")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "ignore tmp")
+      git(root, "checkout", "-q", "-b", "feature")
+      touch(root, "app/models/post.rb", "class Post\nend\n")
+    end
+
+    def evidence = JSON.parse(File.read(File.join(root, RailsAgentHarness::Evidence::PATH)))
+
+    it "runs the verify-only checks that plain runs and hooks skip, and writes passing evidence" do
+      use_checks(fake_check("rubocop", :pass), slow_check("flows", :pass))
+
+      expect(run_cli).to eq(0)
+      expect(calls.map(&:first)).to eq(%w[rubocop])
+      expect(run_cli("verify")).to eq(0)
+      expect(calls.map(&:first)).to eq(%w[rubocop rubocop flows])
+      expect(stdout.string).to include("agent-check: PASS (rubocop, flows)", "evidence written to tmp/agent_harness/verification.json", "bin/agent-check stamp")
+      expect(evidence).to include("passed" => true, "failed_rounds" => 0, "branch" => "feature", "files" => 1)
+      expect(evidence["checks"].map { |check| check["name"] }).to eq(%w[rubocop flows])
+    end
+
+    it "counts failed rounds and tells the agent to stop and ask a human after the third" do
+      use_checks(slow_check("flows", :fail))
+
+      2.times { expect(run_cli("verify")).to eq(1) }
+      expect(stdout.string).to include("failed round 2 of 3")
+      expect(stdout.string).not_to include("STOP")
+      expect(run_cli("verify")).to eq(1)
+      expect(stdout.string).to include("failed round 3 of 3", "STOP: 3 verification rounds in a row failed", "ask how to continue")
+    end
+
+    it "writes no evidence when files change while the checks run" do
+      path = File.join(root, "app/models/post.rb")
+      editing = Class.new(RailsAgentHarness::Checks::Base) do
+        check_name "flows"
+        define_method(:call) do
+          File.write(path, "class Post; def x; end; end\n")
+          pass
+        end
+      end
+      use_checks(editing)
+
+      expect(run_cli("verify")).to eq(1)
+      expect(stdout.string).to include("files changed while the checks ran; no evidence written")
+      expect(File).not_to exist(File.join(root, RailsAgentHarness::Evidence::PATH))
+    end
+
+    it "rejects options that only make sense for single checks" do
+      expect(run_cli("verify", "--only", "tests")).to eq(1)
+      expect(stderr.string).to include("invalid option: --only")
+    end
+
+    it "prints a commit trailer only for current, passing evidence" do
+      expect(run_cli("stamp")).to eq(1)
+      expect(stderr.string).to include("no verification evidence")
+
+      run_cli("verify")
+      expect(run_cli("stamp")).to eq(0)
+      expect(stdout.string).to match(/\AVerified-by: bin\/agent-check verify \S+ pass=rubocop,tests fingerprint=\h{12}\n\z/)
+
+      touch(root, "app/models/post.rb", "class Post; end\n")
+      expect(run_cli("stamp")).to eq(1)
+      expect(stderr.string).to include("files changed after the last bin/agent-check verify")
+    end
+
+    it "keeps evidence from verify --base usable for stamp" do
+      git(root, "branch", "-q", "develop", "main")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "on feature")
+      git(root, "checkout", "-q", "develop")
+      touch(root, "README.md", "develop moved\n")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "develop")
+      git(root, "checkout", "-q", "feature")
+      git(root, "merge", "-q", "--no-edit", "develop")
+
+      expect(run_cli("verify", "--base", "develop")).to eq(0)
+      expect(run_cli("stamp")).to eq(0), stderr.string
+    end
+  end
+
+  describe "review-context" do
+    it "prints the base branch rules, protected files and the checklist" do
+      git(root, "checkout", "-q", "-b", "feature")
+      touch(root, "config/routes.rb", "Rails.application.routes.draw { resources :posts }\n")
+
+      expect(run_cli("review-context")).to eq(0)
+      expect(stdout.string).to include("## REVIEW.md from main", "## Files that judge this change", "### Routes and controllers (config/routes.rb)")
+      expect(run_cli("review-context", "extra")).to eq(1)
+    end
+  end
+
+  describe "hook pre-shell" do
+    def payload(command) = JSON.generate("tool_name" => "Bash", "tool_input" => {"command" => command})
+
+    it "blocks a push without verification evidence and lets other commands through" do
+      expect(run_cli("hook", "pre-shell", stdin: payload("git push -u origin HEAD"))).to eq(2)
+      expect(stderr.string).to include("Not publishing yet: no verification evidence", "bin/agent-check verify")
+
+      expect(run_cli("hook", "pre-shell", stdin: payload("bundle exec rspec"))).to eq(0)
+    end
+
+    it "blocks the call (exit 2) with the reason when it cannot read the command or check it" do
+      expect(run_cli("hook", "pre-shell", stdin: JSON.generate("tool_name" => "Bash", "tool_input" => {}))).to eq(2)
+      expect(stderr.string).to include("blocked because the pre-shell guard could not run (no tool_input.command in hook input)")
+
+      expect(run_cli("hook", "pre-shell", stdin: "nope")).to eq(2)
+      expect(stderr.string).to include("invalid hook input JSON")
+
+      allow(RailsAgentHarness::PullRequestGate).to receive(:new).and_raise(Errno::ENOENT, "git")
+      expect(run_cli("hook", "pre-shell", stdin: payload("git push"))).to eq(2)
+      expect(stderr.string).to include("blocked because the pre-shell guard could not run (Errno::ENOENT")
+    end
+  end
+
+  describe "verify-install" do
+    it "fails, naming the problem, when config/agent_harness.yml can't be loaded" do
+      allow(RailsAgentHarness::Installation).to receive(:verify).and_return([])
+      expect(run_cli("verify-install")).to eq(0)
+      expect(stdout.string).to include("agent-check: installation verified")
+
+      touch(root, "config/agent_harness.yml", "colour: blue\n")
+      stdout.truncate(stdout.rewind)
+      expect(run_cli("verify-install")).to eq(1)
+      expect(stdout.string).to include('config/agent_harness.yml: unknown config key "colour"')
+      expect(stdout.string).not_to include("installation verified")
     end
   end
 

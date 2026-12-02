@@ -95,6 +95,85 @@ RSpec.describe RailsAgentHarness::ClientHook do
     end
   end
 
+  {"codex" => {"tool_name" => "Bash", "tool_input" => {"command" => "git push"}},
+   "copilot" => {"toolName" => "bash", "toolArgs" => JSON.generate("command" => "git push")},
+   "cursor" => {"tool_name" => "Shell", "tool_input" => {"command" => "git push"}},
+   "gemini" => {"tool_name" => "run_shell_command", "tool_input" => {"command" => "git push"}}}.each do |client, payload|
+    it "denies publishing without evidence in #{client}'s pre-tool protocol" do
+      allow_any_instance_of(RailsAgentHarness::PullRequestGate).to receive(:check).with("git push").and_return("Not publishing yet")
+      result = invoke(client, "gate", payload)
+      expect(@status).to eq(0)
+      expect(result.to_s).to include("Not publishing yet")
+      decision = {"codex" => result.dig("hookSpecificOutput", "permissionDecision"), "copilot" => result["permissionDecision"],
+                  "cursor" => result["permission"], "gemini" => result["decision"]}.fetch(client)
+      expect(decision).to eq("deny")
+    end
+  end
+
+  it "allows unrelated tools and non-publishing commands at the gate" do
+    [{"tool_name" => "Read"}, {"tool_name" => "Bash", "tool_input" => {"command" => ["git", "status"]}}].each do |payload|
+      expect(invoke("codex", "gate", payload)).to eq({})
+      expect(@status).to eq(0)
+    end
+    expect(invoke("cursor", "gate", {"tool_name" => "Shell", "tool_input" => {"command" => "ls"}})).to eq("permission" => "allow")
+  end
+
+  it "denies a shell call whose command the gate cannot read, without printing the input" do
+    [{"toolName" => "bash", "toolArgs" => "not json SECRET"}, {"toolName" => "bash", "toolArgs" => {"command" => 12}}, {"toolName" => "bash"},
+      {"toolArgs" => {"command" => "git push"}}, {"toolName" => ""}, {"toolName" => 3}].each do |payload|
+      result = invoke("copilot", "gate", payload)
+
+      expect(@status).to eq(0)
+      expect(result["permissionDecision"]).to eq("deny")
+      expect(result["permissionDecisionReason"]).to include("the gate guard could not run (invalid hook input)")
+      expect(@out.string + @err.string).not_to include("SECRET")
+    end
+  end
+
+  {"codex" => ->(result) { result.dig("hookSpecificOutput", "permissionDecision") }, "copilot" => ->(result) { result["permissionDecision"] },
+   "cursor" => ->(result) { result["permission"] }, "gemini" => ->(result) { result["decision"] }}.each do |client, decision|
+    it "denies in #{client}'s protocol when the gate or the pre-edit guard cannot run" do
+      %w[gate pre].each do |phase|
+        @out = StringIO.new
+        status = RailsAgentHarness::CLI.start(["client-hook", client, phase], root: @root, stdin: StringIO.new("nope"), stdout: @out, stderr: StringIO.new)
+
+        expect(status).to eq(0)
+        expect(decision.call(JSON.parse(@out.string))).to eq("deny")
+        expect(@out.string).to include("the #{phase} guard could not run (invalid hook input)")
+      end
+
+      allow_any_instance_of(RailsAgentHarness::PullRequestGate).to receive(:check).and_raise(Errno::ENOENT, "git")
+      result = invoke(client, "gate", {"tool_name" => "Bash", "toolName" => "bash", "tool_input" => {"command" => "git push"}})
+      expect(decision.call(result)).to eq("deny")
+      expect(result.to_s).to include("the gate guard could not run (Errno::ENOENT")
+
+      allow(RailsAgentHarness::Configuration).to receive(:load).and_raise(RailsAgentHarness::ConfigurationError, "bad config")
+      result = invoke(client, "pre", edit_payload(client, "app/models/post.rb"))
+      expect(decision.call(result)).to eq("deny")
+      expect(result.to_s).to include("the pre guard could not run (RailsAgentHarness::ConfigurationError: bad config)")
+
+      result = invoke(client, "pre", {"tool_name" => "Read", "toolName" => "view", "tool_input" => {"file_path" => "app/models/post.rb"}})
+      expect(decision.call(result)).not_to eq("deny"), "a tool that edits nothing must not need the configuration"
+      expect(@status).to eq(0)
+
+      reader = instance_double(IO)
+      allow(reader).to receive(:read).and_raise(IOError, "closed stream")
+      out = StringIO.new
+      expect(described_class.new(root: @root, stdout: out, stderr: StringIO.new).call(client, "gate", reader)).to eq(0)
+      expect(decision.call(JSON.parse(out.string))).to eq("deny")
+    end
+  end
+
+  it "reports a post-edit or stop hook that cannot run with a non-zero status" do
+    %w[post stop].each do |phase|
+      err = StringIO.new
+      status = RailsAgentHarness::CLI.start(["client-hook", "gemini", phase], root: @root, stdin: StringIO.new("nope"), stdout: StringIO.new, stderr: err)
+
+      expect(status).to eq(1)
+      expect(err.string).to include("client hook failed: invalid hook input")
+    end
+  end
+
   it "resolves Codex patch paths against the session cwd for guards and lint" do
     cwd = File.join(@root, "db")
     payload = edit_payload("codex", "migrate/new.rb").merge("cwd" => cwd)
@@ -143,9 +222,12 @@ RSpec.describe RailsAgentHarness::ClientHook do
     expect(invoke("copilot", "pre", payload)["permissionDecision"]).to eq("deny")
   end
 
-  it "rejects recognized edits without a path" do
-    invoke("gemini", "pre", {"tool_name" => "write_file", "tool_input" => {}})
-    expect(@status).to eq(1)
+  it "denies recognized edits without a path" do
+    result = invoke("gemini", "pre", {"tool_name" => "write_file", "tool_input" => {}})
+
+    expect(@status).to eq(0)
+    expect(result).to include("decision" => "deny")
+    expect(result["reason"]).to include("the pre guard could not run (invalid hook input)")
   end
 
   it "allows read-only Copilot editor views of generated schema" do
@@ -191,8 +273,18 @@ RSpec.describe RailsAgentHarness::ClientHook do
     expect(invoke("codex", "pre", payload)).to eq({})
   end
 
-  it "rejects malformed edit arguments without printing their contents" do
-    invoke("copilot", "pre", {"toolName" => "create", "toolArgs" => "invalid"})
-    expect(@status).to eq(1)
+  it "denies malformed edit arguments without printing their contents" do
+    result = invoke("copilot", "pre", {"toolName" => "create", "toolArgs" => "invalid SECRET"})
+
+    expect(@status).to eq(0)
+    expect(result["permissionDecision"]).to eq("deny")
+    expect(@out.string + @err.string).not_to include("SECRET")
+  end
+
+  it "fails on an unknown client or phase" do
+    err = StringIO.new
+    expect(RailsAgentHarness::CLI.start(["client-hook", "nope", "pre"], root: @root, stdin: StringIO.new("{}"), stdout: StringIO.new, stderr: err)).to eq(1)
+    expect(RailsAgentHarness::CLI.start(["client-hook", "codex", "nope"], root: @root, stdin: StringIO.new("{}"), stdout: StringIO.new, stderr: err)).to eq(1)
+    expect(err.string).to include("unknown client hook")
   end
 end

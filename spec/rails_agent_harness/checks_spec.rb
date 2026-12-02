@@ -19,26 +19,30 @@ RSpec.describe RailsAgentHarness::Checks do
   end
 
   it "registers the default checks in order" do
-    expect(described_class.registry.map(&:check_name)).to eq(%w[migrations rubocop brakeman tests])
+    expect(described_class.registry.map(&:check_name)).to eq(%w[migrations rubocop brakeman test_hygiene tests boot flows])
   end
 
   it "registers a check at the end by default" do
     described_class.register(dummy_check)
 
-    expect(described_class.registry.map(&:check_name)).to eq(%w[migrations rubocop brakeman tests dummy])
+    expect(described_class.registry.map(&:check_name)).to eq(%w[migrations rubocop brakeman test_hygiene tests boot flows dummy])
   end
 
   it "registers a check first with position: :first" do
     described_class.register(dummy_check, position: :first)
 
-    expect(described_class.registry.map(&:check_name)).to eq(%w[dummy migrations rubocop brakeman tests])
+    expect(described_class.registry.map(&:check_name)).to eq(%w[dummy migrations rubocop brakeman test_hygiene tests boot flows])
   end
 
   it "doesn't register a check twice" do
     described_class.register(dummy_check)
     described_class.register(dummy_check, position: :first)
 
-    expect(described_class.registry.map(&:check_name)).to eq(%w[dummy migrations rubocop brakeman tests])
+    expect(described_class.registry.map(&:check_name)).to eq(%w[dummy migrations rubocop brakeman test_hygiene tests boot flows])
+  end
+
+  it "leaves the verify-only checks out of the default set" do
+    expect(described_class.default.map(&:check_name)).to eq(%w[migrations rubocop brakeman test_hygiene tests])
   end
 
   it "rejects an unknown position" do

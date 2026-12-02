@@ -7,9 +7,15 @@ Description:
       AGENTS.md                 agent instructions tuned to this app
       bin/agent-check           the checker
       .claude/settings.json     Claude Code hooks (merged into an existing file)
-      .claude/skills/rails-review/SKILL.md
-                                the rails-review skill (identical copies also in
-                                .agents, .github, .cursor, .gemini and .cline skills)
+      .claude/skills/rails-review/SKILL.md, .claude/skills/rails-verify/SKILL.md
+                                the rails-review and rails-verify skills (identical
+                                copies also in .agents, .github, .cursor, .gemini,
+                                .cline and .junie skills)
+      REVIEW.md                 review rules, read from the base branch (written
+                                once, then owned by the app)
+      config/agent_harness_features.yml
+                                user flows for end-to-end verification (written
+                                once; add flows with bin/rails g agent_harness:flow)
       .codex/hooks.json         Codex CLI hooks
       .github/hooks/rails-agent-harness.json
                                 Copilot harness hooks (VS Code / coding agent)

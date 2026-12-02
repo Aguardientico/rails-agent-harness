@@ -1,0 +1,18 @@
+# The app's features from the user's point of view: the rubric agents verify changes against.
+# bin/agent-check verify runs the tests of every flow whose paths (or tests) the change touches.
+#
+# Add a flow and a system test skeleton with:
+#   bin/rails g agent_harness:flow sign_in --as visitor --goal "Signs in and sees the dashboard" \
+#     --paths "app/controllers/sessions_controller.rb,app/views/sessions/**/*"
+#
+# Each flow:
+#   - id: sign-in                  # stable id, used in reports
+#     name: Sign in
+#     as: visitor                  # who the user is
+#     goal: Signs in with email and password and lands on the dashboard
+#     paths:                       # files behind the flow (globs, or directories)
+#       - app/controllers/sessions_controller.rb
+#       - app/views/sessions/**/*
+#     tests:                       # the system, request or integration tests that prove the goal
+#       - <%= (profile.test_framework == :minitest) ? "test/system/sign_in_test.rb" : "spec/system/sign_in_spec.rb" %>
+flows: []

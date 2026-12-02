@@ -35,7 +35,7 @@ module AgentHarness
         return if candidate.flows.any? { |flow| flow.id == flow_id }
 
         raise Thor::Error, "#{RailsAgentHarness::FeatureMap::PATH}: can't append a flow (flows: must be the last key, in block style); add it by hand"
-      rescue RailsAgentHarness::ConfigurationError => e
+      rescue RailsAgentHarness::Error => e
         raise Thor::Error, "#{e.message}; fix it before adding a flow"
       end
 

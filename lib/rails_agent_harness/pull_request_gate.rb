@@ -156,7 +156,8 @@ module RailsAgentHarness
       @root = root.to_s
     end
 
-    # nil when `command` may run; otherwise the reason it may not.
+    # nil when `command` may run; otherwise the reason it may not. A publishing command the
+    # gate cannot check (broken config, failing git) is blocked, never waved through.
     def check(command)
       return unless self.class.publishes?(command)
 
@@ -171,8 +172,8 @@ module RailsAgentHarness
 
       status = Evidence.new(@root).status(config.base_branch)
       blocked(status.message) unless status.ok
-    rescue Error
-      nil
+    rescue Error, SystemCallError => e
+      blocked("the gate could not check this change (#{e.message.strip})")
     end
 
     private
@@ -186,7 +187,10 @@ module RailsAgentHarness
     def uncommitted
       paths = [%w[diff HEAD --name-only --relative -z], %w[ls-files --others --exclude-standard -z]].flat_map do |args|
         output, status = Open3.capture2e("git", "-c", "core.quotepath=false", *args, chdir: @root)
-        status.success? ? RailsAgentHarness.utf8(output).split("\0") : []
+        output = RailsAgentHarness.utf8(output)
+        raise Error, "git #{args.first} failed: #{output.strip}" unless status.success?
+
+        output.split("\0")
       end
       paths.uniq.reject { |path| path.empty? || Evidence.own?(path) }
     end

@@ -18,6 +18,9 @@ class SmokePackagedGem
     .agents/skills/rails-verify/SKILL.md REVIEW.md config/agent_harness_features.yml
   ].freeze
 
+  # The checks every verify of a flow change in the smoke app must run.
+  RAN = %w[rubocop brakeman tests boot flows].freeze
+
   class Failure < StandardError; end
 
   def call
@@ -142,34 +145,28 @@ class SmokePackagedGem
     output = run "#{test} (skeleton)", [*command, test], chdir: app, expect: 1
     fail!("#{test} did not fail on its own message:\n#{output.lines.last(30).join}") unless output.include?("Write the #{id} flow")
 
-    failed = failed_checks(app, "flow skeleton")
-    fail!("verify on the #{id} skeleton: expected tests and flows to fail, got #{failed}") unless failed == %w[tests flows]
-
+    verify(app, "#{id} flow skeleton", failing: %w[tests flows])
     path = File.join(app, test)
     File.write(path, File.read(path).sub(placeholder) { |line| "#{line[/^\s*/]}visit \"/up\"\n#{line[/^\s*/]}#{assertion}" })
-    failed = failed_checks(app, "flow written")
-    fail!("verify on the written #{id} flow: expected no failed check, got #{failed}") unless failed.empty?
+    verify(app, "#{id} flow written", failing: [])
   end
 
-  # The checks that failed in a fresh verify, after making sure rubocop, tests, boot and flows
-  # ran. Brakeman is left out, and the exit status isn't asserted, because Brakeman also
-  # reports the machine's Ruby version when it has known vulnerabilities.
-  def failed_checks(app, label)
-    statuses = verify_statuses(app, label).except("brakeman")
-    skipped = %w[rubocop tests boot flows].reject { |name| %w[pass fail].include?(statuses[name]) }
-    fail!("bin/agent-check verify (#{label}) did not run #{skipped.join(", ")}: #{statuses}") unless skipped.empty?
-
-    statuses.select { |_, status| status == "fail" }.keys
-  end
-
-  # Check name => status from the evidence of a fresh verify.
-  def verify_statuses(app, label)
+  # A fresh verify must fail exactly the `failing` checks, exit 1 when there are any and 0
+  # otherwise, and run every one of RAN: none may be skipped, Brakeman included. Brakeman also
+  # judges the Ruby the app runs on, so on a Ruby with a known vulnerability the smoke fails
+  # until Ruby is upgraded.
+  def verify(app, label, failing:)
     evidence = File.join(app, "tmp/agent_harness/verification.json")
     FileUtils.rm_f(evidence)
-    output = run "bin/agent-check verify (#{label})", %w[bin/agent-check verify], chdir: app, expect: nil
+    output = run "bin/agent-check verify (#{label})", %w[bin/agent-check verify --verbose], chdir: app, expect: failing.empty? ? 0 : 1
     fail!("bin/agent-check verify (#{label}) wrote no evidence:\n#{output}") unless File.file?(evidence)
 
-    JSON.parse(File.read(evidence)).fetch("checks").to_h { |check| [check.fetch("name"), check.fetch("status")] }
+    statuses = JSON.parse(File.read(evidence)).fetch("checks").to_h { |check| [check.fetch("name"), check.fetch("status")] }
+    skipped = RAN.reject { |name| %w[pass fail].include?(statuses[name]) }
+    fail!("bin/agent-check verify (#{label}) did not run #{skipped.join(", ")}: #{statuses}\n#{output}") unless skipped.empty?
+
+    failed = statuses.select { |_, status| status == "fail" }.keys
+    fail!("bin/agent-check verify (#{label}): expected #{failing} to fail, got #{failed}\n#{output}") unless failed == failing
   end
 
   def rails_new(app)
@@ -205,9 +202,9 @@ class SmokePackagedGem
   def run(label, argv, chdir: Dir.pwd, stdin: nil, expect: 0, env: {})
     puts "$ #{argv.shelljoin}"
     output, status = Open3.capture2e(env, *argv, chdir: chdir, stdin_data: stdin.to_s)
-    return output if expect.nil? || status.exitstatus == expect
+    return output if status.exitstatus == expect
 
-    fail!("#{label}: exit status #{status.exitstatus}, expected #{expect}\n#{output.lines.last(30).join}")
+    fail!("#{label}: exit status #{status.exitstatus}, expected #{expect}\n#{output.lines.last(60).join}")
   end
 
   def fail!(message) = raise(Failure, message)

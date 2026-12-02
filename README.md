@@ -163,7 +163,8 @@ preserved and installation fails; JSONC comments need conversion to JSON first.
 This check validates installed artifacts, not a client's trust settings or version.
 The test suite exercises documented payloads and responses; packaged-gem smoke
 runs verification, and the generated Minitest and RSpec flow tests, in a fresh
-Rails 8.1 app. Live authenticated client sessions are not
+Rails 8.1 app. Every verify of a flow change there must run RuboCop, Brakeman,
+tests, boot and flows (none skipped) with the expected exit status. Live authenticated client sessions are not
 part of CI. See [official capability sources](docs/agent-clients.md) and
 [README en español](README.es.md).
 
@@ -206,13 +207,13 @@ It checks the files changed since the merge base with `base_branch` (committed, 
 |---|---|
 | `migrations` | Migration/schema rules (see [Migration guard](#migration-guard)) |
 | `rubocop` | RuboCop (or Standard) on the changed Ruby files; uses `bin/rubocop` when present |
-| `brakeman` | Brakeman when something under `app/`, `config/`, `lib/` or `Gemfile.lock` changed; fails on High/Medium confidence warnings, and when it couldn't parse a changed file |
+| `brakeman` | Brakeman when something under `app/`, `config/` or `lib/`, the `Gemfile`, `Gemfile.lock` or `.ruby-version` changed (or was deleted); fails on every warning Brakeman reports, whatever its confidence, and on every scan error (a file it couldn't parse wasn't scanned). Brakeman also judges the Ruby version the app declares, so an end-of-life or vulnerable Ruby fails the check until Ruby is upgraded. Warnings a human accepted go in Brakeman's own `config/brakeman.ignore`, which `review-context` lists as a protected file |
 | `test_hygiene` | Fails on `sleep`, retry metadata or retry gems (`rspec-retry`, `minitest-retry`) added to tests: fix flaky tests at the root cause |
 | `tests` | The tests mapped to the changed files (`bundle exec rspec`/`bin/rspec`, or `bin/rails test`) |
 | `boot` | Only in `verify` (or `--only`): `bin/rails zeitwerk:check` when app, config, lib, db or Gemfile files changed, so the app eager-loads the way production boots |
 | `flows` | Only in `verify` (or `--only`): the tests of the flows in `config/agent_harness_features.yml` whose paths or tests the change touches; fails when an affected flow's test file is missing |
 
-Exit status: `0` when nothing failed, `1` when a check failed. As a hook, it exits `2` only for a check failure (or a blocked tool call), `0` for a pass, a skip or bad input, and `1` for an internal error.
+Exit status: `0` when nothing failed, `1` when a check failed. As a Claude Code hook, it exits `2` for a check failure or a blocked tool call, and `0` for a pass or when there is nothing to check. A hook that could not do its job never exits `0`: the guards that run before a tool (`pre-tool-use`, `pre-shell`) block the call with exit `2` and the reason (unreadable input, a broken `config/agent_harness.yml`, a failing `git`), and `post-tool-use` and `stop` exit `1` with the reason. The Codex, Copilot, Cursor and Gemini adapters deny the call in the client's own protocol when the pre-edit guard or the publishing gate cannot run.
 
 Output is plain text, one line when everything passes; each check's details are capped at `max_output_lines` (`--verbose` shows everything).
 
@@ -237,7 +238,7 @@ Agents tend to say "done" after the unit tests pass. The verification workflow m
 2. **Feature map as the rubric.** `config/agent_harness_features.yml` lists the app's flows from the user's point of view (`id`, `name`, `as`, `goal`, `paths`, `tests`). `bin/rails g agent_harness:flow checkout --as customer --goal "Pays and sees the receipt" --paths "app/controllers/orders_controller.rb,app/views/orders/**/*"` adds a flow and a failing system test skeleton (`spec/system/checkout_spec.rb` with `driven_by(:rack_test)`, or `test/system/checkout_test.rb`). New Rails 8.1 apps (8.1.2 and later) come without `test/application_system_test_case.rb`, so in a Minitest app the generator also creates it with `driven_by :rack_test` when it is missing (an existing one is left alone). System tests need the `capybara` gem.
 3. **End to end first, then properties and differential tests.** The skill tells agents to write the flow's system test first, keep it fast (`rack_test` unless JavaScript is needed) and deterministic (Capybara waits, `travel_to`, `perform_enqueued_jobs`, stubbed HTTP), to add seeded property tests for invariants, round trips and idempotency, and differential tests (old vs new on the same input) for data migrations and Rails or gem upgrades.
 4. **Evidence.** `bin/agent-check verify` runs every check, including `boot` and `flows`, and writes `tmp/agent_harness/verification.json` with the results and a fingerprint of the change (merge base, contents of every changed file, deleted files, harness version). Committing the verified files keeps the fingerprint; any edit changes it. When files change while the checks run, no evidence is written. Evidence recorded on the base branch itself, or when the base branch can't be found, compares nothing, so `stamp` and the publishing gate reject it: verify on a branch made from the base. A failed run prints `failed round N of 3`; the third consecutive failure on a branch prints `STOP` and tells the agent to ask a human instead of trying another fix.
-5. **Publishing gate.** The pre-tool hooks of Claude Code (`Bash`), Codex (`Bash`), Copilot (`bash`/`powershell`), Cursor (`Shell`) and Gemini CLI (`run_shell_command`) deny `git push` and `gh pr create` (or `gh pr new`) unless the tree is clean and the evidence passed on exactly this change, also when the command sits in a command substitution or in the script passed to `sh -c`, `bash -c` or `eval`. The gate reads the evidence file and never runs checks, so it stays within hook timeouts. Errors inside the gate allow the command; a hook that cannot start at all follows the client's own policy, so the Copilot command ends with `|| true` (Copilot blocks every tool when a pre-tool hook fails). Turn it off with `guards.pull_request.enabled: false`. Limits: it checks the current checkout, not the branch or remote a push names; a command that commits and pushes in one line is blocked because the tree is dirty when the hook runs (commit first, then push); and it recognizes command lines only, so an agent that publishes another way (an MCP tool, the web UI, a script, a heredoc, a shell alias) is not stopped. The evidence is a local, unsigned file: the gate guards cooperative agents and is not a security boundary. Cursor's shell gate matches the hooks page its documentation URL redirects to, but has not been run in a live session: treat it as experimental. CI must still run the checks.
+5. **Publishing gate.** The pre-tool hooks of Claude Code (`Bash`), Codex (`Bash`), Copilot (`bash`/`powershell`), Cursor (`Shell`) and Gemini CLI (`run_shell_command`) deny `git push` and `gh pr create` (or `gh pr new`) unless the tree is clean and the evidence passed on exactly this change, also when the command sits in a command substitution or in the script passed to `sh -c`, `bash -c` or `eval`. The gate reads the evidence file and never runs checks, so it stays within hook timeouts. A publishing command the gate cannot check (a broken `config/agent_harness.yml`, a failing `git`, an unreadable evidence file, hook input it cannot read) is denied with the reason, never waved through. A hook that cannot start at all, or that times out, follows the client's own policy, which the harness cannot change: Copilot denies the tool call when a pre-tool hook exits non-zero, and other clients may let it through. Turn it off with `guards.pull_request.enabled: false`. Limits: it checks the current checkout, not the branch or remote a push names; a command that commits and pushes in one line is blocked because the tree is dirty when the hook runs (commit first, then push); and it recognizes command lines only, so an agent that publishes another way (an MCP tool, the web UI, a script, a heredoc, a shell alias) is not stopped. The evidence is a local, unsigned file: the gate guards cooperative agents and is not a security boundary. Cursor's shell gate matches the hooks page its documentation URL redirects to, but has not been run in a live session: treat it as experimental. CI must still run the checks.
 6. **Commit stamp (optional).** `git commit -m "..." --trailer "$(bin/agent-check stamp)"` adds `Verified-by: bin/agent-check verify <version> pass=... skip=... fingerprint=<12 hex>`. `stamp` exits 1 without current, passing evidence.
 
 Process rules, the same text in `AGENTS.md` and the skill: verify before saying done, report evidence instead of claims, stop after three failed rounds and ask a human, fix flaky tests at the root cause or delete them with the reason in the commit (never sleeps or retries: the `test_hygiene` check rejects them), don't change the judge (`REVIEW.md`, flow assertions, config, hooks, CI) to pass, and turn repeated misses into one-line `REVIEW.md` rules while pruning the ones that no longer fire. `REVIEW.md` is seeded with "Always", "Project rules" and "Learned rules" sections and a quarterly pruning rule.
@@ -246,7 +247,7 @@ See [docs/verification.md](docs/verification.md) for the evidence format, the ch
 
 ## Configuration
 
-`config/agent_harness.yml` (generated with comments; unknown keys are warned about and ignored, and values of the wrong type are an error):
+`config/agent_harness.yml` (generated with comments; unknown keys and values of the wrong type are an error, so a typo can't silently change a setting):
 
 ```yaml
 # Branch used to compute "changed files" (the merge base with this branch).
@@ -313,7 +314,7 @@ The heuristic and its known limits are documented in [`docs/migration_guard.md`]
 
 ## Compatibility
 
-- **Ruby** 3.3, 3.4 and 4.0, and **Rails** 8.1 (tested in CI), plus Rails `main` (tested as an allowed-to-fail edge job). Only versions still maintained upstream are supported; old ones are dropped when they reach end of life.
+- **Ruby** 3.3, 3.4 and 4.0, and **Rails** 8.1 and Rails `main` (all tested in CI as required jobs; none is allowed to fail). Only versions still maintained upstream are supported; old ones are dropped when they reach end of life. Use a patched Ruby release: Brakeman 8.1.1 and later report Ruby 3.3 before 3.3.14, 3.4 before 3.4.13 and 4.0 before 4.0.10 as vulnerable, and the `brakeman` check fails on them.
 - RSpec or Minitest. RuboCop/Standard and Brakeman are optional: checks for tools that aren't present are skipped.
 - Known limitations: in a monorepo, install the harness in the Rails app's directory and start Claude Code there (Claude Code reads `.claude/settings.json` from the directory it starts in); and with Claude Code worktrees, the post-edit RuboCop hook skips files edited inside a worktree.
 
@@ -327,6 +328,10 @@ bundle exec standardrb
 # Rails main (the default is the latest 8.1.x)
 RAILS_VERSION=main bundle update --all
 RAILS_VERSION=main bundle exec rspec
+
+# The packaged gem in a fresh Rails app. Brakeman must pass there, so run it on a patched
+# Ruby (3.3.14+, 3.4.13+ or 4.0.10+); on a vulnerable one it fails and says why
+script/smoke_packaged_gem
 
 # The before/after demo (checks each step's exit status); --record rewrites demo/OUTPUT.md
 demo/run

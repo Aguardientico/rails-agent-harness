@@ -78,7 +78,7 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "client installation"
       unmatched.each { |tool| expect(Regexp.new(gate.fetch("matcher"))).not_to match(tool) }
     end
     copilot = manifest.dig("clients", "copilot", "config", "hooks", "preToolUse").map { |hook| hook.fetch("bash") }
-    expect(copilot).to eq(["./bin/agent-check client-hook copilot pre", "./bin/agent-check client-hook copilot gate || true"])
+    expect(copilot).to eq(["./bin/agent-check client-hook copilot pre", "./bin/agent-check client-hook copilot gate"])
   end
 
   it "seeds REVIEW.md and the feature map once and never checks or overwrites them" do

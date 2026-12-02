@@ -14,7 +14,7 @@ checks:
     enabled: <%= profile.rubocop? %>
     # Command to run instead of the auto-detected one (null = auto-detect).
     command: null
-  # Brakeman security scan (High/Medium confidence warnings fail).
+  # Brakeman security scan (every warning and every scan error fails).
   brakeman:
     enabled: <%= profile.brakeman? %>
     command: null

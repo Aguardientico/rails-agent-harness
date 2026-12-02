@@ -108,6 +108,19 @@ RSpec.describe RailsAgentHarness::PullRequestGate do
       end
     end
 
+    it "blocks a push it cannot check, with the reason" do
+      with_git_repo do |root|
+        touch(root, "config/agent_harness.yml", "guards: [\n")
+        expect(gate(root).check("git push")).to include("Not publishing yet: the gate could not check this change (Invalid YAML")
+        expect(gate(root).check("git status")).to be_nil
+      end
+
+      Dir.mktmpdir("agent_harness_no_repo") do |root|
+        expect(gate(root).check("git push")).to include("the gate could not check this change (git diff failed:")
+        expect(gate(File.join(root, "missing")).check("git push")).to include("the gate could not check this change (")
+      end
+    end
+
     it "can be turned off in config/agent_harness.yml" do
       with_git_repo do |root|
         load_config(root, "guards:\n  pull_request:\n    enabled: false\n")

@@ -17,12 +17,17 @@ module RailsAgentHarness
       @stderr = stderr
     end
 
+    # `input` is the hook's stdin (an IO, read here so a failing read is handled like any
+    # other failure) or its contents.
     def call(client, phase, input)
       raise ArgumentError, "unknown client hook" unless CLIENTS.include?(client) && PHASES.include?(phase)
-      return gate(client, input) if phase == "gate"
 
+      input = input.read if input.respond_to?(:read)
       payload = JSON.parse(RailsAgentHarness.utf8(input.to_s))
       raise ArgumentError, "hook input must be an object" unless payload.is_a?(Hash)
+      # Without the tool's name a guard can't tell whether the call is its business.
+      raise ArgumentError, "no tool name in hook input" if %w[pre gate].include?(phase) && !tool_name?(payload)
+      return gate(client, payload) if phase == "gate"
       return allow_response(client, phase) if phase == "stop" && (payload["stop_hook_active"] == true || payload.fetch("loop_count", 0).to_i > 0)
       return allow_response(client, phase) if client == "cursor" && phase == "stop" && payload["status"] != "completed"
 
@@ -35,40 +40,54 @@ module RailsAgentHarness
 
       @stdout.puts JSON.generate(response(client, phase, message))
       0
-    rescue JSON::ParserError, ArgumentError
-      @stderr.puts "agent-check: invalid client hook or input"
-      1
+    rescue => e
+      raise unless CLIENTS.include?(client) && PHASES.include?(phase)
+
+      guard_failed(client, phase, e)
     end
 
     private
 
+    # A guard that could not run never allows the tool call: before a tool runs, the client
+    # gets its own denial with the reason (the input itself is never printed, only the error
+    # class for malformed input). After the fact there is nothing to deny, so the error goes
+    # to stderr with a non-zero status.
+    def guard_failed(client, phase, error)
+      reason = (error.is_a?(JSON::ParserError) || error.is_a?(ArgumentError)) ? "invalid hook input" : "#{error.class}: #{error.message}"
+      unless %w[pre gate].include?(phase)
+        @stderr.puts "agent-check: client hook failed: #{reason}"
+        return 1
+      end
+
+      @stdout.puts JSON.generate(response(client, "pre", "agent-check: blocked because the #{phase} guard could not run (#{reason}). Fix that, then try again."))
+      0
+    end
+
     # A shell command that publishes the change, without fresh passing evidence, is denied with
-    # the client's pre-tool response. Anything the gate doesn't understand is allowed: some
-    # clients block every tool call when a pre-tool hook fails.
-    def gate(client, input)
-      command = shell_command(input)
-      message = command && PullRequestGate.new(root: @root).check(command)
+    # the client's pre-tool response. Tools that aren't a shell are not the gate's business.
+    def gate(client, payload)
+      return allow_response(client, "gate") unless SHELL_TOOLS.include?(payload["tool_name"] || payload["toolName"])
+
+      message = PullRequestGate.new(root: @root).check(shell_command(payload))
       return allow_response(client, "gate") unless message
 
       @stdout.puts JSON.generate(response(client, "pre", message))
       0
-    rescue => e
-      @stderr.puts "agent-check: pull request gate skipped: #{e.class}"
-      allow_response(client, "gate")
     end
 
-    def shell_command(input)
-      payload = JSON.parse(RailsAgentHarness.utf8(input.to_s))
-      return unless payload.is_a?(Hash)
-      return unless SHELL_TOOLS.include?(payload["tool_name"] || payload["toolName"])
+    def tool_name?(payload)
+      name = payload["tool_name"] || payload["toolName"]
+      name.is_a?(String) && !name.empty?
+    end
 
+    def shell_command(payload)
       args = payload["tool_input"] || payload["toolArgs"]
       args = JSON.parse(args) if args.is_a?(String)
       command = args["command"] if args.is_a?(Hash)
       command = command.join(" ") if command.is_a?(Array) && command.all?(String)
-      command if command.is_a?(String)
-    rescue JSON::ParserError
-      nil
+      raise ArgumentError, "no command in the shell tool input" unless command.is_a?(String)
+
+      command
     end
 
     def allow_response(client, phase)
@@ -119,9 +138,14 @@ module RailsAgentHarness
       File.expand_path(path, payload["cwd"])
     end
 
+    # Tools that edit nothing are none of the guard's business, so they are allowed before the
+    # configuration is even read (Copilot sends every tool call to this hook).
     def guard_message(client, payload)
+      edits = edits(client, payload)
+      return if edits.empty?
+
       guard = Guards::MigrationGuard.new(root: @root, config: Configuration.load(@root))
-      edits(client, payload).filter_map do |tool, path|
+      edits.filter_map do |tool, path|
         decision = guard.pre_tool_use({"tool_name" => tool, "tool_input" => {"file_path" => path}})
         decision.message unless decision.allowed?
       end.join("\n")

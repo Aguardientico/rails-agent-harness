@@ -27,6 +27,21 @@ RSpec.describe RailsAgentHarness::ReviewContext do
     end
   end
 
+  it "raises when git can't read REVIEW.md from the base, never reporting that as no rules" do
+    with_git_repo("REVIEW.md" => "# Rules\n- Base rule\n") do |root|
+      git(root, "checkout", "-q", "-b", "feature")
+      failed = instance_double(Process::Status, success?: false)
+      allow(Open3).to receive(:capture3).and_call_original
+      allow(Open3).to receive(:capture3).with("git", "show", "main:./REVIEW.md", anything).and_return(["", "fatal: unable to read blob\n", failed])
+
+      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, "git show main:./REVIEW.md failed: fatal: unable to read blob")
+
+      allow(Open3).to receive(:capture3).with("git", "ls-tree", "--name-only", "main", "--", "REVIEW.md", anything).and_return(["", "fatal: unable to read tree\n", failed])
+
+      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, "git ls-tree --name-only main -- REVIEW.md failed: fatal: unable to read tree")
+    end
+  end
+
   it "never substitutes the checkout's REVIEW.md when the base branch is missing" do
     with_git_repo("REVIEW.md" => "- Self-approved rule\n") do |root|
       text = context(root, base: "trunk").to_s

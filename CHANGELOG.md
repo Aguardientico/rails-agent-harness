@@ -36,6 +36,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list of Claude hook entries per event.
 - Re-record the demo transcript with the current generated files and check output.
 
+- **Breaking:** errors, warnings and security findings are no longer dropped in these places.
+  - The `brakeman` check fails on every warning Brakeman reports, whatever its confidence
+    (Weak ones passed before), and on every scan error (errors in unchanged files passed
+    before). It runs Brakeman with its own exit statuses, rejects output that isn't a
+    Brakeman report, and also runs when the `Gemfile`, `.ruby-version` or a deleted file
+    under `app/`, `config/` or `lib/` is the only change.
+  - Unknown keys in `config/agent_harness.yml` are an error (they were warned about and
+    ignored), also for `verify-install`. A `Gemfile.lock` that can't be parsed or lists no gems is an error (it read as "no RuboCop,
+    no Brakeman" and skipped their checks). `review-context` fails when git can't read
+    `REVIEW.md` from the base branch (it read as "no rules"). The install generator fails on
+    an existing config it can't load (it used the default base branch) or an unreadable
+    `Gemfile.lock`, before writing anything else.
+  - Hooks fail closed. The publishing gate denies a `git push` or `gh pr create` it cannot
+    check (broken config, failing git, unreadable hook input); it allowed them before. The
+    pre-edit guards of every client deny, in the client's protocol, a call they cannot
+    check. Claude Code's `pre-tool-use` and `pre-shell` hooks exit 2 in that case, and
+    `post-tool-use` and `stop` exit 1 on input they cannot read (all exited 0). The Copilot
+    gate command no longer ends with `|| true`.
+  - CI: the Rails `main` jobs are required like the rest (no `continue-on-error`), and the
+    package file list is compared with `set -euo pipefail` and `diff`, so a failing `tar` or
+    `git` can't pass as "no difference".
+  - The packaged-gem smoke test requires RuboCop, Brakeman, tests, boot and flows to run in
+    every verify of a flow change and asserts its exit status; it left Brakeman out before. Brakeman
+    8.1.1 reports Ruby 3.3 before 3.3.14, 3.4 before 3.4.13 and 4.0 before 4.0.10 as
+    vulnerable, so the smoke needs a patched Ruby.
+  - Standard lints the demo's base and good scenarios and the dummy schema; only the demo's
+    deliberately bad change stays out.
+
 ### Fixed
 
 - `bin/rails g agent_harness:flow` works in new Rails 8.1 Minitest apps, which since 8.1.2 no
@@ -44,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LoadError`. It stops when `Gemfile.lock` has no `capybara` or an RSpec app has no
   `spec/rails_helper.rb`, and keeps the commas of brace globs in `--paths`. The smoke test now
   runs the generated Minitest and RSpec flow tests in a fresh Rails 8.1 app, and CI runs it on
-  Rails 8.1 (required) and Rails main (allowed to fail).
+  Rails 8.1 and Rails main.
 - The publishing gate also catches `gh pr new`, the script passed to `sh -c`, `bash -c` or
   `eval`, and command substitutions, including those inside double quotes.
 - `test_hygiene` tokenizes Ruby, so strings, heredocs and comments never count, and `retry:`

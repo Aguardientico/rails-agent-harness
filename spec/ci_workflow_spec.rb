@@ -40,19 +40,18 @@ RSpec.describe ".github/workflows/ci.yml" do
     expect(lint["steps"].map { |step| step["run"] }).to include("bundle exec standardrb")
   end
 
-  it "tests Ruby 3.3/3.4/4.0 on Rails 8.1 plus an allowed-to-fail Rails main job" do
+  it "tests Ruby 3.3/3.4/4.0 on Rails 8.1 plus Rails main, all required" do
     jobs = expand_matrix(test_job["strategy"]["matrix"])
 
     expect(test_job["strategy"]["fail-fast"]).to be(false)
     expect(jobs).to contain_exactly(
-      {"ruby" => "3.3", "rails" => "8.1", "experimental" => false},
-      {"ruby" => "3.4", "rails" => "8.1", "experimental" => false},
-      {"ruby" => "4.0", "rails" => "8.1", "experimental" => false},
-      {"ruby" => "4.0", "rails" => "main", "experimental" => true}
+      {"ruby" => "3.3", "rails" => "8.1"},
+      {"ruby" => "3.4", "rails" => "8.1"},
+      {"ruby" => "4.0", "rails" => "8.1"},
+      {"ruby" => "4.0", "rails" => "main"}
     )
-    expect(test_job["continue-on-error"]).to eq("${{ matrix.experimental }}")
     expect(test_job["env"]).to eq("RAILS_VERSION" => "${{ matrix.rails }}")
-    expect(test_job["name"]).to start_with("Ruby ${{ matrix.ruby }} / Rails ${{ matrix.rails }}")
+    expect(test_job["name"]).to eq("Ruby ${{ matrix.ruby }} / Rails ${{ matrix.rails }}")
     expect(test_job["steps"].map { |step| step["run"] }).to include("bundle exec rspec")
   end
 
@@ -65,23 +64,35 @@ RSpec.describe ".github/workflows/ci.yml" do
     expect(demo["steps"].map { |step| step["run"] }).to include("demo/run")
   end
 
-  it "builds the gem and checks its file list" do
+  it "builds the gem and requires its file list to be exactly the tracked files" do
     steps = workflow["jobs"]["build"]["steps"]
-    run = ->(name) { steps.find { |step| step["name"] == name }.fetch("run") }
+    list = steps.find { |step| step["name"] == "List the packaged and the tracked files" }
 
-    expect(steps.map { |step| step["run"] }).to include("gem build rails_agent_harness.gemspec", "tar -xOf rails_agent_harness-*.gem data.tar.gz | tar -tz")
-    expect(run["Only lib/**, LICENSE.txt, README.md and CHANGELOG.md are packaged"]).to include("grep -vE '^(lib/|LICENSE.txt$|README.md$|CHANGELOG.md$)'")
-    expect(run["Every tracked lib/ file, LICENSE.txt, README.md and CHANGELOG.md is packaged"]).to eq(
-      "! comm -23 <(git ls-files lib LICENSE.txt README.md CHANGELOG.md | sort) <(tar -xOf rails_agent_harness-*.gem data.tar.gz | tar -tz | sort) | grep ."
-    )
+    expect(steps.map { |step| step["run"] }).to include("gem build rails_agent_harness.gemspec", "diff tracked.txt packaged.txt")
+    expect(list["shell"]).to eq("bash")
+    expect(list["run"].lines.map(&:strip)).to eq([
+      "set -euo pipefail",
+      "tar -xOf rails_agent_harness-*.gem data.tar.gz > data.tar.gz",
+      "tar -tzf data.tar.gz | sort > packaged.txt",
+      "git ls-files lib LICENSE.txt README.md CHANGELOG.md | sort > tracked.txt",
+      "test -s packaged.txt",
+      "test -s tracked.txt",
+      "cat packaged.txt"
+    ])
+  end
+
+  it "has no job or step that may fail without failing the workflow" do
+    source = File.read(File.join(DummyAppHelper::GEM_ROOT, ".github/workflows/ci.yml"))
+
+    expect(source).not_to match(/continue-on-error|\|\| true|allowed to fail/)
+    expect(workflow["jobs"].values.flat_map { |job| job["steps"] }.filter_map { |step| step["run"] }).to all(satisfy { |run| !run.lstrip.start_with?("!") })
   end
 
   it "installs the packaged gem into fresh Rails 8.1 and Rails main apps on Ruby 4.0" do
     smoke = workflow["jobs"]["smoke"]
     setup = smoke["steps"].find { |step| step["uses"] == "ruby/setup-ruby@v1" }
 
-    expect(smoke["strategy"]["matrix"]).to eq("rails" => ["8.1"], "experimental" => [false], "include" => [{"rails" => "main", "experimental" => true}])
-    expect(smoke["continue-on-error"]).to eq("${{ matrix.experimental }}")
+    expect(smoke["strategy"]["matrix"]).to eq("rails" => ["8.1", "main"])
     expect(smoke["env"]).to eq("RAILS_VERSION" => "${{ matrix.rails }}")
     expect(setup["with"]).to eq("ruby-version" => "4.0")
     expect(smoke["steps"].map { |step| step["run"] }).to include("script/smoke_packaged_gem")
@@ -90,7 +101,15 @@ RSpec.describe ".github/workflows/ci.yml" do
   it "runs the generated flow tests of both frameworks in the smoke app" do
     script = File.read(File.join(DummyAppHelper::GEM_ROOT, "script/smoke_packaged_gem"))
 
-    expect(script).to include("bin/rails test", "bundle exec rspec", "rspec:install", "failed == %w[tests flows]", "failed.empty?")
+    expect(script).to include("bin/rails test", "bundle exec rspec", "rspec:install", "failing: %w[tests flows]", "failing: []")
+  end
+
+  it "requires every check, Brakeman included, to run in the smoke app and asserts verify's exit status" do
+    script = File.read(File.join(DummyAppHelper::GEM_ROOT, "script/smoke_packaged_gem"))
+
+    expect(script).to include("RAN = %w[rubocop brakeman tests boot flows].freeze", "expect: failing.empty? ? 0 : 1", "failed == failing",
+      "skipped = RAN.reject { |name| %w[pass fail].include?(statuses[name]) }", "unless skipped.empty?")
+    expect(script).not_to match(/except\(|expect: nil/)
   end
 
   it "only tests Ruby versions the gemspec allows" do

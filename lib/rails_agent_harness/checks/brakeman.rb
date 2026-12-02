@@ -4,39 +4,51 @@ require "json"
 
 module RailsAgentHarness
   module Checks
-    # Brakeman, failing on High and Medium confidence warnings. Brakeman applies
+    # Brakeman, failing on every warning it reports, whatever its confidence, and on every
+    # scan error (a file it couldn't parse wasn't scanned). Brakeman applies
     # config/brakeman.ignore itself.
     class Brakeman < Base
       check_name "brakeman"
 
-      ARGS = %w[--quiet --no-pager --format json --no-exit-on-warn --no-exit-on-error].freeze
-      FAILING_CONFIDENCE = %w[High Medium].freeze
-      # Only changes here can change Brakeman's findings; anything else skips it to keep hooks fast.
-      RELEVANT = %r{\A(app/|config/|lib/|Gemfile\.lock\z)}
+      ARGS = %w[--quiet --no-pager --format json].freeze
+      # Only changes here can change Brakeman's findings (it reads the Ruby version from the
+      # Gemfile, the lockfile and .ruby-version); anything else skips it to keep hooks fast.
+      # Brakeman's exit statuses for a finished scan: clean (or asked not to exit on findings),
+      # warnings found, scan errors.
+      FINDINGS_STATUS = [0, 3, 7].freeze
+      RELEVANT = %r{\A(?:(?:app|config|lib)/|(?:Gemfile(?:\.lock)?|\.ruby-version)\z)}
 
       def call
         return skip("disabled in config/agent_harness.yml") unless enabled?
         return skip("Brakeman not detected") unless profile.brakeman? || configured_command
-        return skip("no changed files under app/, config/ or lib/") if files.none? { |file| file.match?(RELEVANT) }
+        return skip("no app, config, lib, Gemfile or .ruby-version changes") unless touched_files.any?(RELEVANT)
 
         result = run(command + ARGS, separate_stderr: true)
         report = parse(result.stdout)
         unless report
           return failure("could not read Brakeman's JSON output (exit status #{result.exit_status})", tail(result.output))
         end
-        # With --no-exit-on-warn/--no-exit-on-error, a non-zero exit means Brakeman itself failed.
-        return failure("brakeman exited with status #{result.exit_status}", tail(result.output)) unless result.success?
 
-        warnings = report.fetch("warnings", []).select { |warning| FAILING_CONFIDENCE.include?(warning["confidence"]) }
+        warnings = report.fetch("warnings")
         errors = scan_errors(report)
-        unscanned = errors.select { |error| files.any? { |file| mentions?(error, file) } }
-        return pass if warnings.empty? && unscanned.empty?
+        if warnings.empty? && errors.empty?
+          # Brakeman exits 0 only when it has nothing to report, so any other status with a
+          # clean report means Brakeman itself failed.
+          return result.success? ? pass : failure("brakeman exited with status #{result.exit_status}", tail(result.output))
+        end
 
         details = warnings.map do |warning|
           "#{warning["file"]}:#{warning["line"]} [#{warning["confidence"]}] #{warning["warning_type"]}: #{warning["message"]}"
         end
-        summary = [(pluralize(warnings.size, "warning") if warnings.any?), (pluralize(unscanned.size, "changed file") + " not scanned" if unscanned.any?)]
-        failure(summary.compact.join(", "), details.sort + errors.map { |error| "brakeman error: #{error}" })
+        details = details.sort + errors.map { |error| "brakeman error: #{error}" }
+        summary = [(pluralize(warnings.size, "warning") if warnings.any?), (pluralize(errors.size, "scan error") if errors.any?)]
+        # Any other status next to findings means Brakeman also failed on its own: say so and
+        # keep what it printed on stderr.
+        unless FINDINGS_STATUS.include?(result.exit_status)
+          summary << "exit status #{result.exit_status}"
+          details = tail(result.output.delete_prefix(result.stdout)) + details
+        end
+        failure(summary.compact.join(", "), details)
       end
 
       private
@@ -48,30 +60,21 @@ module RailsAgentHarness
         %w[bundle exec brakeman]
       end
 
-      # Brakeman prints the JSON report on stdout (stderr is read separately, so warnings
-      # printed there can't break parsing).
+      # Brakeman prints the JSON report on stdout (stderr is read separately, so what it prints
+      # there can't break parsing). Anything that isn't a report with its scan information and
+      # its lists of warnings and errors is unreadable output, never a clean scan.
       def parse(stdout)
         report = JSON.parse(stdout)
-        report.is_a?(Hash) ? report : nil
+        report if report.is_a?(Hash) && report["scan_info"].is_a?(Hash) && report["warnings"].is_a?(Array) && report["warnings"].all?(Hash) && report["errors"].is_a?(Array)
       rescue JSON::ParserError
         nil
       end
 
-      # Messages for files Brakeman couldn't parse, and so didn't scan, such as
+      # Messages for what Brakeman couldn't process, such as
       # "app/models/x.rb:3 :: parse error on value ... While processing app/models/x.rb"
-      # (`location` is a Brakeman backtrace, not the app file). An error naming a changed file
-      # fails the check, since that change wasn't scanned; other errors are only listed, so a
-      # pre-existing problem can't trap the agent.
-      # Whether `message` names `file` as a whole path, relative or under the root (so
-      # lib/a.rb doesn't match app/lib/a.rb). The root may be a symlink (macOS tmp dirs), so
-      # its real path is stripped too.
-      def mentions?(message, file)
-        relative = [root, (File.realpath(root) if File.exist?(root))].compact.uniq.reduce(message) { |text, dir| text.gsub("#{dir}/", "") }
-        relative.match?(/(\A|\s)#{Regexp.escape(file)}(:|\s|\z)/)
-      end
-
+      # (`location` is a Brakeman backtrace, not the app file).
       def scan_errors(report)
-        Array(report["errors"]).filter_map { |error| error["error"].to_s.strip if error.is_a?(Hash) }
+        report.fetch("errors").map { |error| (error.is_a?(Hash) ? error["error"] : error).to_s.strip }
       end
     end
   end

@@ -240,9 +240,11 @@ commit message, and shell comments are ignored. Quotes nested inside a
 substitution that is itself inside double quotes (`"$(git -C "$dir" push)"`),
 heredocs, shell variables and aliases that expand to
 a publishing command, script files, MCP tools and the web UI can publish outside
-that check. The gate is
-designed to fail open on unsupported input or inspection errors. Runtime hook
-failures remain subject to client policy. `guards.pull_request.enabled: false`
+that check. A publishing
+command the gate cannot check (a broken `config/agent_harness.yml`, a failing
+`git`, an unreadable evidence file, hook input it cannot read) is denied with
+the reason. A hook that cannot start, or that times out, remains subject to
+client policy. `guards.pull_request.enabled: false`
 disables the gate. CI remains the gate for merging. Use `bin/agent-check verify`
 in CI if you need the boot and flow checks there.
 

@@ -262,8 +262,16 @@ RSpec.describe RailsAgentHarness::Configuration do
     end
 
     context "with unknown keys" do
-      it "warns once per unknown key without raising" do
-        write_config(<<~YAML)
+      def unknown_key_error(yaml)
+        path = write_config(yaml)
+        described_class.load(root)
+        nil
+      rescue RailsAgentHarness::ConfigurationError => e
+        e.message.delete_prefix("#{path}: ")
+      end
+
+      it "raises ConfigurationError naming every unknown key" do
+        message = unknown_key_error(<<~YAML)
           base_branch: develop
           colour: blue
           checks:
@@ -275,33 +283,16 @@ RSpec.describe RailsAgentHarness::Configuration do
             bar:
               enabled: false
         YAML
-        config = nil
 
-        expect { config = described_class.load(root) }.to output(<<~ERR).to_stderr
-          agent_harness: unknown config key "colour" in config/agent_harness.yml
-          agent_harness: unknown config key "checks.foo" in config/agent_harness.yml
-          agent_harness: unknown config key "guards.bar" in config/agent_harness.yml
-        ERR
-        expect(config.base_branch).to eq("develop")
-        expect(config.check_enabled?(:rubocop)).to be(false)
+        expect(message).to eq('unknown config keys "colour", "checks.foo", "guards.bar"')
       end
 
-      it "warns for unknown entries left empty" do
-        write_config(<<~YAML)
-          checks:
-            rubcop:
-          guards:
-            migratons:
-        YAML
-
-        expect { described_class.load(root) }.to output(<<~ERR).to_stderr
-          agent_harness: unknown config key "checks.rubcop" in config/agent_harness.yml
-          agent_harness: unknown config key "guards.migratons" in config/agent_harness.yml
-        ERR
+      it "raises for unknown entries left empty" do
+        expect(unknown_key_error("checks:\n  rubcop:\nguards:\n  migratons:\n")).to eq('unknown config keys "checks.rubcop", "guards.migratons"')
       end
 
-      it "warns for unknown keys inside a known entry" do
-        write_config(<<~YAML)
+      it "raises for unknown keys inside a known entry" do
+        message = unknown_key_error(<<~YAML)
           checks:
             rubocop:
               comand: bin/rubocop
@@ -309,60 +300,20 @@ RSpec.describe RailsAgentHarness::Configuration do
             schema:
               enabeld: false
         YAML
-        config = nil
 
-        expect { config = described_class.load(root) }.to output(<<~ERR).to_stderr
-          agent_harness: unknown config key "checks.rubocop.comand" in config/agent_harness.yml
-          agent_harness: unknown config key "guards.schema.enabeld" in config/agent_harness.yml
-        ERR
-        expect(config.check_command(:rubocop)).to be_nil
-        expect(config.guard_enabled?(:schema)).to be(true)
+        expect(message).to eq('unknown config keys "checks.rubocop.comand", "guards.schema.enabeld"')
       end
 
-      it "drops unknown keys so #to_h only contains the documented schema" do
-        write_config(<<~YAML)
-          colour: blue
-          checks:
-            rubcop:
-            foo:
-              enabled: true
-            rubocop:
-              comand: bin/rubocop
-              enabled: false
-          guards:
-            bar: 1
-        YAML
-        config = nil
-        expect { config = described_class.load(root) }.to output.to_stderr
-
-        expected = expected_defaults.merge(
-          "checks" => expected_defaults["checks"].merge("rubocop" => {"enabled" => false, "command" => nil})
-        )
-        expect(config.to_h).to eq(expected)
-      end
-
-      it "warns about and drops non-string keys" do
+      it "raises for non-string keys" do
         # Psych returns Integer/boolean keys for `1:` and YAML 1.1 booleans like `on:`.
-        write_config("on: true\nchecks:\n  1:\n")
-        config = nil
-
-        expect { config = described_class.load(root) }.to output(<<~ERR).to_stderr
-          agent_harness: unknown config key "true" in config/agent_harness.yml
-          agent_harness: unknown config key "checks.1" in config/agent_harness.yml
-        ERR
-        expect(config.to_h).to eq(expected_defaults)
+        expect(unknown_key_error("on: true\nchecks:\n  1:\n")).to eq('unknown config keys "true", "checks.1"')
       end
 
-      it "does not type-check unknown keys" do
-        write_config("checks:\n  foo:\n    enabled: maybe\n")
+      it "names the file and prints nothing to stderr" do
+        path = write_config("colour: blue\n")
 
-        expect { described_class.load(root) }.to output(/checks\.foo/).to_stderr
-      end
-
-      it "does not warn for a valid file" do
-        write_config("checks:\n  brakeman:\n    enabled: false\n")
-
-        expect { described_class.load(root) }.not_to output.to_stderr
+        expect { expect { described_class.load(root) }.to raise_error(RailsAgentHarness::ConfigurationError, %(#{path}: unknown config key "colour")) }
+          .not_to output.to_stderr
       end
     end
   end
@@ -381,14 +332,6 @@ RSpec.describe RailsAgentHarness::Configuration do
 
     it "raises ArgumentError for a check name used as a guard" do
       expect { config.guard_enabled?(:rubocop) }.to raise_error(ArgumentError)
-    end
-
-    it "raises ArgumentError for an unknown key that only appears in the file" do
-      write_config("checks:\n  foo:\n    enabled: true\n")
-      config = nil
-      expect { config = described_class.load(root) }.to output.to_stderr
-
-      expect { config.check_enabled?(:foo) }.to raise_error(ArgumentError)
     end
   end
 end

@@ -51,12 +51,18 @@ module AgentHarness
       # migration generator.
       def self.exit_on_failure? = true
 
+      # Stops before writing anything else when the stack can't be detected (an unreadable
+      # Gemfile.lock) or the config that stays can't be loaded: every later file depends on them.
       def create_config_file
+        profile
         if File.exist?(File.join(destination_root, RailsAgentHarness::Configuration::PATH)) && !options[:force]
           say_status :exists, "#{RailsAgentHarness::Configuration::PATH} (skipped; use --force to overwrite)", :blue
         else
           template "agent_harness.yml.tt", RailsAgentHarness::Configuration::PATH
         end
+        RailsAgentHarness::Configuration.load(destination_root)
+      rescue RailsAgentHarness::Error => e
+        raise Thor::Error, "#{e.message}; fix it and run the generator again"
       end
 
       def create_agents_md
@@ -357,8 +363,6 @@ module AgentHarness
       # base_branch from config/agent_harness.yml (written by the first step), for templates.
       def base_branch
         RailsAgentHarness::Configuration.load(destination_root).base_branch
-      rescue RailsAgentHarness::ConfigurationError
-        RailsAgentHarness::Configuration::DEFAULTS["base_branch"]
       end
 
       # A rendered templates/shared/_rails_review_<name>.md.tt partial, shared by the

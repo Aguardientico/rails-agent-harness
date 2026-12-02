@@ -85,7 +85,7 @@
             },
             {
               "type": "command",
-              "bash": "./bin/agent-check client-hook copilot gate || true",
+              "bash": "./bin/agent-check client-hook copilot gate",
               "timeoutSec": 30
             }
           ],

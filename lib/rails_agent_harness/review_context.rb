@@ -182,11 +182,18 @@ module RailsAgentHarness
       lines.join("\n")
     end
 
+    # The file's content on `ref`, or nil when `ref` doesn't have it. Any other git failure is
+    # an error: it must not read as "there are no review rules".
     def show(ref, path)
-      output, status = Open3.capture2e("git", "show", "#{ref}:./#{path}", chdir: @root)
-      status.success? ? RailsAgentHarness.utf8(output) : nil
-    rescue SystemCallError
-      nil
+      git("ls-tree", "--name-only", ref, "--", path).strip.empty? ? nil : git("show", "#{ref}:./#{path}")
+    end
+
+    # stdout of a git command that must succeed (what it prints on stderr is only for the error).
+    def git(*args)
+      stdout, stderr, status = Open3.capture3("git", *args, chdir: @root)
+      raise Error, "git #{args.join(" ")} failed: #{RailsAgentHarness.utf8(stderr).strip}" unless status.success?
+
+      RailsAgentHarness.utf8(stdout)
     end
   end
 end

@@ -52,9 +52,11 @@ on completion, and would add a second transport without strengthening the gates.
   credential, global configuration or editor permission changes are performed.
 - Pre-edit checks support documented file paths / Codex patch headers. Shell,
   arbitrary MCP edits, unsupported tool shapes, editor completions and legacy
-  clients are not a filesystem security boundary. Unknown tools are ignored;
-  malformed recognized arguments report an error. Client error/timeout policy
-  may fail open, so CI is still needed.
+  clients are not a filesystem security boundary. Tools the guard
+  doesn't cover are allowed; input the pre-edit guard or the gate cannot read,
+  and any error while they run, deny the tool call in the client's own protocol
+  with the reason. A hook that cannot start or that times out follows the
+  client's policy, which may fail open, so CI is still needed.
 - Cursor Delete maps to Edit: generated schemas are protected; existing migrations
   may be deleted, consistent with Codex patch deletion. Hook lint paths containing
   commas remain unsupported by the shared `--files` comma-separated interface.
@@ -80,7 +82,12 @@ on completion, and would add a second transport without strengthening the gates.
 - The evidence file is local and unsigned. An agent that writes or deletes it
   defeats the gate or the failed-round count; the gate guards cooperative
   agents and is not a security boundary.
-- The gate checks for a clean tree and current passing evidence. Unsupported
-  inputs and inspection errors can fail open. Hook execution failures are
-  subject to client policy.
+- The gate checks for a clean tree and current passing evidence. A publishing
+  command it cannot check (broken config, failing git, unreadable input) is
+  denied with the reason. A hook that cannot start or that times out is
+  subject to client policy: per its hooks reference (read 2026-12-02), Copilot
+  denies the tool call when a pre-tool hook exits non-zero and lets it through
+  on a timeout. Cursor's `failClosed` option is not set by the generator: its
+  documentation URL redirects to another product's site, so the option's exact
+  form could not be confirmed.
 - CI remains the gate for merging. See the [verification workflow](verification.md).

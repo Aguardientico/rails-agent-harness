@@ -22,11 +22,14 @@ module RailsAgentHarness
   #   bin/agent-check verify [options]   every check, including the slow ones, then write the evidence
   #   bin/agent-check stamp              print a commit trailer for passing, current evidence
   #   bin/agent-check review-context     review rules from the base branch and a checklist for the diff
-  #   bin/agent-check hook EVENT         Claude Code hook: exit 0 (pass, skip or bad input),
-  #                                      2 (check failure, report on stderr) or 1 (harness error)
+  #   bin/agent-check hook EVENT         Claude Code hook: exit 0 (pass or nothing to check),
+  #                                      2 (check failure or blocked call, reason on stderr; also
+  #                                      a pre-tool guard that could not run) or 1 (the hook failed)
   class CLI
     # Hook event (as passed on the command line) => method handling it.
     HOOKS = {"pre-tool-use" => :pre_tool_use_hook, "pre-shell" => :pre_shell_hook, "post-tool-use" => :post_tool_use_hook, "stop" => :stop_hook}
+    # Hooks that guard a tool call before it runs.
+    BLOCKING_HOOKS = %w[pre-tool-use pre-shell].freeze
 
     # `root` is the app directory; the generated binstub passes its own app so the right app is
     # checked even when it lives in a subdirectory of a larger repository.
@@ -45,10 +48,15 @@ module RailsAgentHarness
     def run(argv)
       return hook(argv[1]) if argv.first == "hook"
       if argv.first == "client-hook"
-        return ClientHook.new(root: root, stdout: @stdout, stderr: @stderr).call(argv[1], argv[2], @stdin.read)
+        return ClientHook.new(root: root, stdout: @stdout, stderr: @stderr).call(argv[1], argv[2], @stdin)
       end
       if argv == ["verify-install"]
         problems = Installation.verify(root)
+        begin
+          Configuration.load(root)
+        rescue ConfigurationError => e
+          problems << e.message
+        end
         @stdout.puts(problems.empty? ? "agent-check: installation verified" : problems.join("\n"))
         return problems.empty? ? 0 : 1
       end
@@ -219,14 +227,36 @@ module RailsAgentHarness
         return 1
       end
 
-      payload = read_hook_payload or return 0
+      payload = read_hook_payload or return hook_failed(event, "the hook input could not be read")
       send(handler, payload)
+    rescue => e
+      hook_failed(event, "#{e.class}: #{e.message}")
+    end
+
+    # A hook that could not do its job says so and never exits 0: a guard that runs before a
+    # tool blocks the call (exit 2), since it could not check it; the others exit 1.
+    def hook_failed(event, reason)
+      unless BLOCKING_HOOKS.include?(event)
+        @stderr.puts "agent-check: #{event} hook failed: #{reason}"
+        return 1
+      end
+
+      @stderr.puts "agent-check: blocked because the #{event} guard could not run (#{reason}). Fix that, then try again."
+      2
     end
 
     # Before Write/Edit: the migration/schema guard. Blocked calls exit 2 with the reason on
     # stderr (Claude Code blocks the tool call and shows it to the model). No git, no
     # subprocesses.
     def pre_tool_use_hook(payload)
+      return hook_failed("pre-tool-use", "no tool_name in hook input") unless payload["tool_name"].is_a?(String) && !payload["tool_name"].empty?
+      # Tools that edit nothing are none of the guard's business: allowed without reading the config.
+      return 0 unless Guards::MigrationGuard::FILE_TOOLS.include?(payload["tool_name"])
+
+      tool_input = payload["tool_input"]
+      file_path = tool_input["file_path"] if tool_input.is_a?(Hash)
+      return hook_failed("pre-tool-use", "no tool_input.file_path in hook input") unless file_path.is_a?(String) && !file_path.empty?
+
       decision = Guards::MigrationGuard.new(root: root, config: Configuration.load(root)).pre_tool_use(payload)
       return 0 if decision.allowed?
 
@@ -239,7 +269,7 @@ module RailsAgentHarness
     def pre_shell_hook(payload)
       tool_input = payload["tool_input"]
       command = tool_input["command"] if tool_input.is_a?(Hash)
-      return 0 unless command.is_a?(String)
+      return hook_failed("pre-shell", "no tool_input.command in hook input") unless command.is_a?(String)
 
       message = PullRequestGate.new(root: root).check(command)
       return 0 unless message
@@ -252,10 +282,10 @@ module RailsAgentHarness
     def post_tool_use_hook(payload)
       tool_input = payload["tool_input"]
       file_path = tool_input["file_path"] if tool_input.is_a?(Hash)
-      return ignore_hook("no tool_input.file_path in hook input") unless file_path.is_a?(String) && !file_path.empty?
+      return hook_failed("post-tool-use", "no tool_input.file_path in hook input") unless file_path.is_a?(String) && !file_path.empty?
 
       file = relative_path(file_path)
-      return ignore_hook("#{file_path} is outside the project") unless file
+      return 0 unless file
       return 0 unless File.file?(File.join(root, file))
 
       config = Configuration.load(root)
@@ -284,16 +314,11 @@ module RailsAgentHarness
       payload = JSON.parse(RailsAgentHarness.utf8(@stdin.read.to_s))
       return payload if payload.is_a?(Hash)
 
-      ignore_hook("hook input is not a JSON object")
+      @stderr.puts "agent-check: hook input is not a JSON object"
       nil
-    rescue JSON::ParserError => e
-      ignore_hook("invalid hook input JSON (#{e.message.lines.first.strip})")
+    rescue JSON::ParserError
+      @stderr.puts "agent-check: invalid hook input JSON"
       nil
-    end
-
-    def ignore_hook(reason)
-      @stderr.puts "agent-check: #{reason}; skipping"
-      0
     end
 
     def runner(config, files, only, added: nil, changes: nil)

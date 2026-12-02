@@ -201,20 +201,22 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(calls).to eq([["rubocop", %w[app/models/post.rb]]])
     end
 
-    it "ignores files outside the project, missing files and bad input with exit 0" do
+    it "exits 0 for files outside the project and missing files" do
       expect(run_cli("hook", "post-tool-use", stdin: payload("/etc/hosts"))).to eq(0)
-      expect(stderr.string).to include("/etc/hosts is outside the project; skipping")
-
       expect(run_cli("hook", "post-tool-use", stdin: payload(File.join(root, "gone.rb")))).to eq(0)
+      expect(calls).to be_empty
+    end
 
-      expect(run_cli("hook", "post-tool-use", stdin: "not json")).to eq(0)
-      expect(stderr.string).to include("invalid hook input JSON")
+    it "exits 1 with the reason on input it cannot read" do
+      expect(run_cli("hook", "post-tool-use", stdin: "not json")).to eq(1)
+      expect(stderr.string).to include("invalid hook input JSON", "post-tool-use hook failed")
 
-      expect(run_cli("hook", "post-tool-use", stdin: "")).to eq(0)
-      expect(run_cli("hook", "post-tool-use", stdin: "[]")).to eq(0)
-      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => {}))).to eq(0)
+      expect(run_cli("hook", "post-tool-use", stdin: "")).to eq(1)
+      expect(run_cli("hook", "post-tool-use", stdin: "[]")).to eq(1)
+      expect(stderr.string).to include("hook input is not a JSON object")
+      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => {}))).to eq(1)
       expect(stderr.string).to include("no tool_input.file_path")
-      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => "bad"))).to eq(0)
+      expect(run_cli("hook", "post-tool-use", stdin: JSON.generate("tool_input" => "bad"))).to eq(1)
       expect(stderr.string).to include("no tool_input.file_path")
       expect(calls).to be_empty
     end
@@ -250,8 +252,9 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(calls).to be_empty
     end
 
-    it "exits 0 on invalid input" do
-      expect(run_cli("hook", "stop", stdin: "{")).to eq(0)
+    it "exits 1 with the reason on invalid input" do
+      expect(run_cli("hook", "stop", stdin: "{")).to eq(1)
+      expect(stderr.string).to include("invalid hook input JSON", "stop hook failed")
       expect(calls).to be_empty
     end
   end
@@ -276,12 +279,25 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(run_cli("hook", "pre-tool-use", stdin: JSON.generate("tool_name" => "Bash", "tool_input" => {"command" => "bin/rails g migration X"}))).to eq(0)
     end
 
-    it "exits 0 with a warning on bad input, and 1 on internal errors" do
-      expect(run_cli("hook", "pre-tool-use", stdin: "nope")).to eq(0)
-      expect(stderr.string).to include("invalid hook input JSON")
+    it "blocks the call (exit 2) with the reason when the guard cannot run" do
+      expect(run_cli("hook", "pre-tool-use", stdin: "nope")).to eq(2)
+      expect(stderr.string).to include("invalid hook input JSON", "blocked because the pre-tool-use guard could not run")
+
+      expect(run_cli("hook", "pre-tool-use", stdin: "nope SECRET")).to eq(2)
+      expect(stderr.string).not_to include("SECRET")
+
+      expect(run_cli("hook", "pre-tool-use", stdin: JSON.generate("tool_input" => {"file_path" => "db/schema.rb"}))).to eq(2)
+      expect(stderr.string).to include("no tool_name in hook input")
+
+      ["", nil, 3].each do |path|
+        expect(run_cli("hook", "pre-tool-use", stdin: payload("Write", path))).to eq(2)
+        expect(stderr.string).to include("blocked because the pre-tool-use guard could not run (no tool_input.file_path in hook input)")
+      end
 
       allow(RailsAgentHarness::Configuration).to receive(:load).and_raise(RailsAgentHarness::ConfigurationError, "bad config")
-      expect(run_cli("hook", "pre-tool-use", stdin: payload("Edit", "db/schema.rb"))).to eq(1)
+      expect(run_cli("hook", "pre-tool-use", stdin: payload("Edit", "app/models/post.rb"))).to eq(2)
+      expect(stderr.string).to include("blocked because the pre-tool-use guard could not run (RailsAgentHarness::ConfigurationError: bad config)")
+      expect(run_cli("hook", "pre-tool-use", stdin: payload("Read", "app/models/post.rb"))).to eq(0)
     end
 
     it "honors guards disabled in config" do
@@ -447,7 +463,32 @@ RSpec.describe RailsAgentHarness::CLI do
       expect(stderr.string).to include("Not publishing yet: no verification evidence", "bin/agent-check verify")
 
       expect(run_cli("hook", "pre-shell", stdin: payload("bundle exec rspec"))).to eq(0)
-      expect(run_cli("hook", "pre-shell", stdin: JSON.generate("tool_name" => "Bash", "tool_input" => {}))).to eq(0)
+    end
+
+    it "blocks the call (exit 2) with the reason when it cannot read the command or check it" do
+      expect(run_cli("hook", "pre-shell", stdin: JSON.generate("tool_name" => "Bash", "tool_input" => {}))).to eq(2)
+      expect(stderr.string).to include("blocked because the pre-shell guard could not run (no tool_input.command in hook input)")
+
+      expect(run_cli("hook", "pre-shell", stdin: "nope")).to eq(2)
+      expect(stderr.string).to include("invalid hook input JSON")
+
+      allow(RailsAgentHarness::PullRequestGate).to receive(:new).and_raise(Errno::ENOENT, "git")
+      expect(run_cli("hook", "pre-shell", stdin: payload("git push"))).to eq(2)
+      expect(stderr.string).to include("blocked because the pre-shell guard could not run (Errno::ENOENT")
+    end
+  end
+
+  describe "verify-install" do
+    it "fails, naming the problem, when config/agent_harness.yml can't be loaded" do
+      allow(RailsAgentHarness::Installation).to receive(:verify).and_return([])
+      expect(run_cli("verify-install")).to eq(0)
+      expect(stdout.string).to include("agent-check: installation verified")
+
+      touch(root, "config/agent_harness.yml", "colour: blue\n")
+      stdout.truncate(stdout.rewind)
+      expect(run_cli("verify-install")).to eq(1)
+      expect(stdout.string).to include('config/agent_harness.yml: unknown config key "colour"')
+      expect(stdout.string).not_to include("installation verified")
     end
   end
 

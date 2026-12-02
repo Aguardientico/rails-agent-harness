@@ -88,7 +88,12 @@ hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla
    web, un script, un heredoc o un alias de shell). La evidencia es un archivo
    local sin firma: el control protege frente a agentes que cooperan y no es
    una barrera de seguridad.
-   Ante errores de inspección, el control permite continuar. `guards.pull_request.enabled: false` lo desactiva.
+   Si el control no puede inspeccionar una publicación (configuración rota, `git` que
+   falla, evidencia ilegible o entrada del hook que no puede leer), la deniega e
+   indica el motivo; nunca la deja pasar. Un hook que no llega a arrancar o agota su
+   tiempo sigue la política del cliente, que el harness no puede cambiar: Copilot
+   deniega la herramienta si un hook previo termina con error; otros clientes pueden
+   dejarla pasar. `guards.pull_request.enabled: false` lo desactiva.
    CI sigue siendo la barrera para fusionar. En Cursor, el control de shell
    coincide con la página de hooks a la que redirige su URL de documentación,
    pero no se ha ejecutado en una sesión real: considéralo experimental.
@@ -103,10 +108,29 @@ mismo tipo de fallo dos veces, propón una regla breve y fechada en `REVIEW.md`.
 Revisa la lista cada trimestre o cuando supere unas 20 reglas. Retira las que
 lleven seis meses sin detectar un problema o que ya aplique un verificador.
 
+`brakeman` (si está activado y Brakeman está instalado; si no, se informa como
+omitido con el motivo) se ejecuta cuando
+cambia (o se borra) algo en `app/`, `config/` o `lib/`, el `Gemfile`, `Gemfile.lock`
+o `.ruby-version`, y falla con cualquier aviso de Brakeman, sea cual sea su
+confianza, y con cualquier error de escaneo. Brakeman también evalúa la versión de
+Ruby que declara la app, así que un Ruby vulnerable o sin soporte hace fallar la
+comprobación hasta actualizarlo (usa 3.3.14, 3.4.13, 4.0.10 o posteriores). Los
+avisos aceptados por una persona van en `config/brakeman.ignore`, que
+`review-context` señala como archivo protegido. Una clave desconocida en
+`config/agent_harness.yml` o un `Gemfile.lock` ilegible son errores, no avisos.
+Un hook que no puede hacer su trabajo nunca termina con éxito. En Claude Code,
+`pre-tool-use` y `pre-shell` bloquean la llamada con código 2 y el motivo (entrada
+ilegible, configuración rota, `git` que falla), y `post-tool-use` y `stop` terminan
+con código 1. En Codex, Copilot, Cursor y Gemini, la guardia previa a editar y el
+control de publicación deniegan la llamada en el protocolo del cliente. CI ejecuta
+Rails 8.1 y Rails `main` como trabajos obligatorios; ninguno tiene permitido fallar.
+
 Consulta la [guía de verificación](docs/verification.md).
 
 La suite prueba contratos de entrada/salida documentados y la instalación desde
 la gema empaquetada. Esa prueba de humo también ejecuta la verificación y las
-pruebas de flujo generadas con Minitest y con RSpec en una app nueva de Rails 8.1. No se afirma una certificación con sesiones autenticadas de
+pruebas de flujo generadas con Minitest y con RSpec en una app nueva de Rails 8.1. Cada
+verificación de un cambio de flujo debe ejecutar allí RuboCop, Brakeman, tests, boot y flows
+(ninguno omitido) con el código de salida esperado. No se afirma una certificación con sesiones autenticadas de
 todos los clientes. Consulta [fuentes oficiales y límites](docs/agent-clients.md),
 el [README en inglés](README.md) y su configuración detallada.

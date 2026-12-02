@@ -25,19 +25,16 @@ jobs:
       - run: bundle exec standardrb
 
   test:
-    name: Ruby ${{ matrix.ruby }} / Rails ${{ matrix.rails }}${{ matrix.experimental && ' (allowed to fail)' || '' }}
+    name: Ruby ${{ matrix.ruby }} / Rails ${{ matrix.rails }}
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         ruby: ["3.3", "3.4", "4.0"]
         rails: ["8.1"]
-        experimental: [false]
         include:
           - ruby: "4.0"
             rails: main
-            experimental: true
     env:
       RAILS_VERSION: ${{ matrix.rails }}
     steps:
@@ -71,24 +68,26 @@ jobs:
           ruby-version: "3.3"
           bundler-cache: true
       - run: gem build rails_agent_harness.gemspec
-      - run: tar -xOf rails_agent_harness-*.gem data.tar.gz | tar -tz
-      - name: Only lib/**, LICENSE.txt, README.md and CHANGELOG.md are packaged
-        run: "! tar -xOf rails_agent_harness-*.gem data.tar.gz | tar -tz | grep -vE '^(lib/|LICENSE.txt$|README.md$|CHANGELOG.md$)'"
-      - name: Every tracked lib/ file, LICENSE.txt, README.md and CHANGELOG.md is packaged
-        run: "! comm -23 <(git ls-files lib LICENSE.txt README.md CHANGELOG.md | sort) <(tar -xOf rails_agent_harness-*.gem data.tar.gz | tar -tz | sort) | grep ."
+      - name: List the packaged and the tracked files
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xOf rails_agent_harness-*.gem data.tar.gz > data.tar.gz
+          tar -tzf data.tar.gz | sort > packaged.txt
+          git ls-files lib LICENSE.txt README.md CHANGELOG.md | sort > tracked.txt
+          test -s packaged.txt
+          test -s tracked.txt
+          cat packaged.txt
+      - name: The package is exactly the tracked lib/ files, LICENSE.txt, README.md and CHANGELOG.md
+        run: diff tracked.txt packaged.txt
 
   smoke:
-    name: Packaged gem in a fresh Rails ${{ matrix.rails }} app${{ matrix.experimental && ' (allowed to fail)' || '' }}
+    name: Packaged gem in a fresh Rails ${{ matrix.rails }} app
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        rails: ["8.1"]
-        experimental: [false]
-        include:
-          - rails: main
-            experimental: true
+        rails: ["8.1", "main"]
     env:
       RAILS_VERSION: ${{ matrix.rails }}
     steps:

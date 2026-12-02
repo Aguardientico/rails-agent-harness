@@ -2,6 +2,9 @@ Description:
     Adds a user flow to config/agent_harness_features.yml (the app's features
     from the user's point of view) and a failing system test skeleton for it:
     test/system/NAME_test.rb (Minitest) or spec/system/NAME_spec.rb (RSpec).
+    In a Minitest app without test/application_system_test_case.rb (new Rails
+    8.1.2+ apps don't have one) it also creates that file with driven_by :rack_test;
+    an existing one is left as it is. System tests need the capybara gem.
     bin/agent-check verify runs the flow's tests whenever a change touches its
     paths. Fill in the test, then make it pass.
 

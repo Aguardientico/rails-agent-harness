@@ -29,6 +29,21 @@ RSpec.describe RailsAgentHarness::Runner do
     expect(report.failed?).to be(false)
   end
 
+  it "runs the fast checks by default, leaving the verify-only ones to verify" do
+    seen = []
+    allow(RailsAgentHarness::Checks).to receive(:registry).and_return(%w[fast slow].map do |name|
+      Class.new(RailsAgentHarness::Checks::Base) do
+        check_name name
+        verify_only! if name == "slow"
+        define_method(:call) { seen << name && pass }
+      end
+    end)
+
+    described_class.new(root: "/app", config: nil, profile: nil, files: [], runner: AgentCheckHelper::FakeRunner.new).call
+
+    expect(seen).to eq(["fast"])
+  end
+
   describe "report" do
     it "is one line when nothing failed" do
       text = report([result("rubocop", :pass), result("brakeman", :pass), result("tests", :skip, "no tests mapped to changed files")]).to_s(max_lines: 40)

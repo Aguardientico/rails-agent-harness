@@ -48,7 +48,49 @@ RSpec.describe AgentHarness::Generators::FlowGenerator do
     expect(map.flows.sole.tests).to eq(["test/system/admin/sign_in_test.rb"])
     expect(map.flows.sole.goal).to eq("TODO: what the admin wants and sees")
     test = File.read(File.join(root, "test/system/admin/sign_in_test.rb"))
+    expect(test).to start_with(%(require "application_system_test_case"\n))
     expect(test).to include("class AdminSignInFlowTest < ApplicationSystemTestCase", "flunk")
+    expect(File.read(File.join(root, "test/application_system_test_case.rb"))).to eq(<<~RUBY)
+      require "test_helper"
+
+      class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
+        driven_by :rack_test
+      end
+    RUBY
+  end
+
+  it "leaves the app's own application_system_test_case.rb alone and writes none for RSpec" do
+    touch(root, "test/test_helper.rb")
+    touch(root, "test/application_system_test_case.rb", "# the app's\n")
+    generate("sign_in")
+    expect(File.read(File.join(root, "test/application_system_test_case.rb"))).to eq("# the app's\n")
+
+    touch(root, "spec/rails_helper.rb")
+    generate("sign_up")
+    expect(File).to exist(File.join(root, "spec/system/sign_up_spec.rb"))
+  end
+
+  it "refuses to write a flow whose test could not load: no Capybara or no rails_helper" do
+    touch(root, "test/test_helper.rb")
+    touch(root, "Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    rspec-rails (8.0.2)\n    capybara-screenshot (1.0.26)\n")
+    expect { generate("sign_in") }.to raise_error(SystemExit)
+    expect(File).not_to exist(File.join(root, "config/agent_harness_features.yml"))
+
+    touch(root, "Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    capybara (3.40.0)\n    rspec-rails (8.0.2)\n")
+    expect { generate("sign_in") }.to raise_error(SystemExit)
+    expect(File).not_to exist(File.join(root, "config/agent_harness_features.yml"))
+
+    touch(root, "spec/rails_helper.rb")
+    generate("sign_in")
+    expect(map.flows.sole.tests).to eq(["spec/system/sign_in_spec.rb"])
+  end
+
+  it "keeps the commas of brace globs and character classes in --paths" do
+    touch(root, "spec/rails_helper.rb")
+    generate("users", "--paths", "app/views/users/{new,edit}.html.erb,app/models/user.rb, app/views/[},a]/*", "lib/x.rb")
+
+    expect(map.flows.sole.paths).to eq(["app/views/users/{new,edit}.html.erb", "app/models/user.rb", "app/views/[},a]/*", "lib/x.rb"])
+    expect(map.affected(["app/views/users/edit.html.erb"]).map(&:id)).to eq(["users"])
   end
 
   it "appends to existing flows and refuses a duplicate id" do

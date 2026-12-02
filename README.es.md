@@ -66,6 +66,9 @@ hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla
 2. Consulta `config/agent_harness_features.yml`, el mapa de flujos de usuario.
    Si falta un flujo, `bin/rails g agent_harness:flow checkout --as customer --goal "Paga y ve el recibo"`
    añade la entrada y una prueba de sistema que falla hasta que la completes.
+   Las apps nuevas de Rails 8.1 (desde 8.1.2) ya no traen `test/application_system_test_case.rb`:
+   en una app con Minitest el generador lo crea con `driven_by :rack_test` si
+   falta (si existe, no lo toca). Las pruebas de sistema necesitan la gema `capybara`.
    Asocia al flujo sus rutas de código y archivos de prueba. Prueba lo que ve el
    usuario y añade pruebas de propiedades o diferenciales cuando corresponda.
 3. Ejecuta `bin/agent-check verify`. Incluye la comprobación de arranque (`boot`)
@@ -75,14 +78,20 @@ hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla
    sin encontrarla, no compara nada y el control de publicación la rechaza. Si cambias archivos
    después, vuelve a verificar antes de crear el commit. `bin/agent-check stamp`
    genera una línea opcional `Verified-by` para el mensaje del commit.
-4. Los hooks de la tabla controlan `git push` y `gh pr create`. Requieren un
+4. Los hooks de la tabla controlan `git push` y `gh pr create` (o `gh pr new`),
+   también dentro de una sustitución de comandos o del script que recibe
+   `sh -c`, `bash -c` o `eval`. Requieren un
    árbol de trabajo limpio y evidencia vigente de una verificación satisfactoria.
    Solo ven la línea del comando de shell y el checkout actual, no la rama o el
    remoto que nombra el push; haz el commit antes del push, en otro comando.
+   No detienen a quien publica por otra vía (una herramienta MCP, la interfaz
+   web, un script, un heredoc o un alias de shell). La evidencia es un archivo
+   local sin firma: el control protege frente a agentes que cooperan y no es
+   una barrera de seguridad.
    Ante errores de inspección, el control permite continuar. `guards.pull_request.enabled: false` lo desactiva.
-   CI sigue siendo la barrera para fusionar. En Cursor, el control de shell sigue
-   el contrato `preToolUse` auditado para herramientas de archivos y queda pendiente
-   su verificación por separado.
+   CI sigue siendo la barrera para fusionar. En Cursor, el control de shell
+   coincide con la página de hooks a la que redirige su URL de documentación,
+   pero no se ha ejecutado en una sesión real: considéralo experimental.
 
 Tras tres rondas fallidas, detente y pide ayuda a una persona. Informa de los
 comandos, sus resultados, los flujos probados y lo que quedó por verificar.
@@ -97,6 +106,7 @@ lleven seis meses sin detectar un problema o que ya aplique un verificador.
 Consulta la [guía de verificación](docs/verification.md).
 
 La suite prueba contratos de entrada/salida documentados y la instalación desde
-la gema empaquetada. No se afirma una certificación con sesiones autenticadas de
+la gema empaquetada. Esa prueba de humo también ejecuta la verificación y las
+pruebas de flujo generadas con Minitest y con RSpec en una app nueva de Rails 8.1. No se afirma una certificación con sesiones autenticadas de
 todos los clientes. Consulta [fuentes oficiales y límites](docs/agent-clients.md),
 el [README en inglés](README.md) y su configuración detallada.

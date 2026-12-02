@@ -78,10 +78,19 @@ jobs:
         run: "! comm -23 <(git ls-files lib LICENSE.txt README.md CHANGELOG.md | sort) <(tar -xOf rails_agent_harness-*.gem data.tar.gz | tar -tz | sort) | grep ."
 
   smoke:
-    name: Packaged gem in a fresh Rails app
+    name: Packaged gem in a fresh Rails ${{ matrix.rails }} app${{ matrix.experimental && ' (allowed to fail)' || '' }}
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        rails: ["8.1"]
+        experimental: [false]
+        include:
+          - rails: main
+            experimental: true
     env:
-      RAILS_VERSION: main
+      RAILS_VERSION: ${{ matrix.rails }}
     steps:
       - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@v1

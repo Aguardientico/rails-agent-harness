@@ -56,12 +56,16 @@ module RailsAgentHarness
     end
 
     # Writes the record for `report` and returns it. `failed_rounds` counts consecutive failed
-    # runs on the same branch and goes back to 0 on a pass.
+    # runs on the same branch and goes back to 0 on a pass. `failed_rounds_by_branch` only keeps
+    # the running streaks of branches that still exist, so it doesn't grow with every branch.
     def write(report:, fingerprint:, changes:, base_branch:)
       previous = self.class.load(@root) || {}
       branch = git("symbolic-ref", "--short", "HEAD") || git("rev-parse", "HEAD")
       streaks = previous["failed_rounds_by_branch"].is_a?(Hash) ? previous["failed_rounds_by_branch"] : {}
       rounds = report.failed? ? streaks[branch].to_i + 1 : 0
+      branches = git("for-each-ref", "--format=%(refname:short)%0a%(refname:lstrip=2)", "refs/heads").to_s.lines.map(&:chomp)
+      streaks = streaks.select { |name, count| count.is_a?(Integer) && count.positive? && branches.include?(name) }
+      streaks = streaks.except(branch.to_s).merge(rounds.positive? ? {branch.to_s => rounds} : {})
       record = {
         "version" => 1,
         "harness" => VERSION,
@@ -75,7 +79,7 @@ module RailsAgentHarness
         "head" => git("rev-parse", "HEAD"),
         "verified_at" => Time.now.utc.iso8601,
         "failed_rounds" => rounds,
-        "failed_rounds_by_branch" => streaks.merge(branch.to_s => rounds),
+        "failed_rounds_by_branch" => streaks,
         "files" => report.files.size,
         "checks" => report.results.map { |result| {"name" => result.name, "status" => result.status.to_s, "summary" => result.summary} }
       }

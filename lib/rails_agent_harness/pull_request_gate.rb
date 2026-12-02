@@ -13,19 +13,125 @@ module RailsAgentHarness
   class PullRequestGate
     SEPARATORS = /&&|\|\||[;|&\n]/
     QUOTED = /"(?:\\.|[^"\\])*"|'[^']*'/
-    GROUPING = /\A(?:\$\(|[({`])+/
+    PLACEHOLDER = /\u{E000}(\d+)\u{E000}/
+    SUBSTITUTION = "\u{E001}"
+    COMMENT = /(?<=\A|[\s;&|()])#[^\n]*/
+    ANSI_QUOTED = /\$'(?:\\.|[^'\\])*'/
+    PARAMETER = /\$\{[^}]*\}/
+    GROUPING = /\A(?:[({])+/
     PREFIXES = %w[env command exec nohup time sudo if then else elif do while until ! xargs].freeze
     GIT_OPTIONS_WITH_VALUE = %w[-C -c --git-dir --work-tree --namespace --exec-path --config-env].freeze
+    SHELLS = %w[sh bash zsh dash ksh].freeze
+    SHELL_OPTIONS_WITH_VALUE = %w[-o +o -O +O --rcfile --init-file].freeze
+    GH_PR_CREATE = %w[create new].freeze
+    MAX_DEPTH = 5
 
-    # Whether a shell command line pushes commits or opens a pull request.
-    def self.publishes?(command)
-      unquoted = command.to_s.gsub(QUOTED) { |quoted| quoted[1..-2].match?(/[\s;&|]/) ? "''" : quoted[1..-2] }
-      unquoted.split(SEPARATORS).any? do |segment|
-        words = segment.split.map { |word| word.sub(GROUPING, "").sub(/[)}`]+\z/, "") }.reject(&:empty?)
+    # Whether a shell command line pushes commits or opens a pull request. Quoted text and
+    # comments are data, except where the shell runs them: command substitutions (also inside
+    # double quotes) and the script given to `sh -c` (bash, zsh, ...) or `eval`.
+    def self.publishes?(command, depth = 0)
+      return false if depth > MAX_DEPTH
+
+      quoted = []
+      escape_end = nil
+      text = command.to_s.delete("\u0000\u{E000}\u{E001}").gsub(/\\.|#{ANSI_QUOTED}|#{PARAMETER}|#{QUOTED}|#{COMMENT}/mo) do |literal|
+        start = $~.begin(0)
+        next literal.tap { escape_end = $~.end(0) } if literal.start_with?("\\")
+        next (start == escape_end) ? literal : "" if literal.start_with?("#")
+        next literal if literal.start_with?("${")
+
+        literal = "'#{literal[2..-2].delete("'")}'" if literal.start_with?("$'")
+        next literal[1..-2] unless literal[1..-2].match?(/[\s;&|()`#]/)
+
+        quoted << literal
+        "\u{E000}#{quoted.size - 1}\u{E000}"
+      end
+      restore = ->(part) { part.gsub(PLACEHOLDER) { quoted.fetch($1.to_i) } }
+      text, nested = substitutions(text)
+      nested = nested.map(&restore) + quoted.select { |literal| literal.start_with?('"') }.flat_map { |literal| substitutions(literal[1..-2]).last }
+      return true if nested.any? { |script| publishes?(script, depth + 1) }
+
+      text.split(SEPARATORS).any? do |segment|
+        words = segment.split.map { |word| word.sub(GROUPING, "").sub(/[)}]+\z/, "") }.reject(&:empty?)
         words = words.drop_while { |word| PREFIXES.include?(word) || word.match?(/\A[A-Za-z_][A-Za-z0-9_]*=/) }
-        git_push?(words) || gh_pr_create?(words)
+        words = words.map { |word| word.match?(/\A#{PLACEHOLDER}\z/o) ? unquote(quoted.fetch(word[PLACEHOLDER, 1].to_i)) : word }
+        git_push?(words) || gh_pr_create?(words) || scripts(words).any? { |script| publishes?(script, depth + 1) }
       end
     end
+
+    # What the shell passes on for a quoted word: double quotes drop one level of escapes.
+    def self.unquote(literal)
+      literal.start_with?('"') ? literal[1..-2].gsub(/\\(["\\$`])/, '\1') : literal[1..-2]
+    end
+    private_class_method :unquote
+
+    # `text` with each top-level `$(...)` and backtick substitution replaced by a one-word
+    # marker, and the contents of those substitutions. Quoted text inside a `$(...)` is skipped
+    # when looking for its closing parenthesis, and left for the nested check to judge.
+    def self.substitutions(text)
+      outer = +""
+      found = []
+      index = 0
+      while index < text.size
+        if text[index] == "\\"
+          outer << text[index, 2]
+          index += 2
+        elsif text[index] == "`"
+          close = text.index(/(?<!\\)`/, index + 1) || text.size
+          found << text[(index + 1)...close]
+          outer << SUBSTITUTION
+          index = close + 1
+        elsif text[index, 2] == "$("
+          close = closing_parenthesis(text, index + 2)
+          found << text[(index + 2)...close]
+          outer << SUBSTITUTION
+          index = close + 1
+        else
+          outer << text[index]
+          index += 1
+        end
+      end
+      [outer, found]
+    end
+    private_class_method :substitutions
+
+    # The index of the `)` that closes a `$(` whose contents start at `index` (the end of the
+    # text when it is never closed).
+    def self.closing_parenthesis(text, index)
+      depth = 1
+      while index < text.size
+        if text[index] == "\\"
+          index += 1
+        elsif (literal = text[index..][/\A(?:#{QUOTED})/o])
+          index += literal.size - 1
+        elsif text[index] == "("
+          depth += 1
+        elsif text[index] == ")"
+          depth -= 1
+          return index if depth.zero?
+        end
+        index += 1
+      end
+      text.size
+    end
+    private_class_method :closing_parenthesis
+
+    # The scripts a segment hands to a shell: the arguments of `eval`, and the one after `-c`
+    # among the options of `sh` (bash, zsh, ...).
+    def self.scripts(words)
+      return [] unless words.first
+      return [words.drop(1).join(" ")] if words.first == "eval"
+      return [] unless SHELLS.include?(File.basename(words.first))
+
+      index = 1
+      while words[index]&.match?(/\A[-+]/) && words[index] != "--"
+        return [words[index + 1].to_s] if words[index].match?(/\A-[A-Za-z]*c\z/)
+
+        index += SHELL_OPTIONS_WITH_VALUE.include?(words[index]) ? 2 : 1
+      end
+      []
+    end
+    private_class_method :scripts
 
     def self.git_push?(words)
       return false unless words.first && File.basename(words.first) == "git"
@@ -42,7 +148,7 @@ module RailsAgentHarness
       return false unless words.first && File.basename(words.first) == "gh"
 
       index = words.index("pr")
-      !index.nil? && words[index + 1] == "create"
+      !index.nil? && GH_PR_CREATE.include?(words[index + 1])
     end
     private_class_method :gh_pr_create?
 

@@ -10,7 +10,7 @@ RSpec.describe RailsAgentHarness::PullRequestGate do
         "/usr/bin/git push", "bin/agent-check && git push", "git add -A; git commit -m x; git push",
         "GIT_TRACE=1 git push", "env FOO=bar git push", "gh pr create --fill", "gh pr create -t 'x' -b \"y\"",
         "echo done\ngh pr create", "(cd app && git push)", "$(git push)", "{ git push; }",
-        "git \"push\"", "if git push; then echo ok; fi"
+        "git \"push\"", "if git push; then echo ok; fi", "gh pr new --fill", "gh pr new -t 'x'"
       ].each { |command| expect(described_class.publishes?(command)).to be(true), command }
     end
 
@@ -20,6 +20,31 @@ RSpec.describe RailsAgentHarness::PullRequestGate do
         "gh pr view 12", "gh pr list", "git stash push", "pushd app", "git commit -m \"fix; git push later\"",
         "git commit -m 'a && gh pr create'", "", nil
       ].each { |command| expect(described_class.publishes?(command)).to be(false), command.inspect }
+    end
+  end
+
+  describe ".publishes? with nested commands" do
+    it "looks inside shell scripts, eval and command substitutions" do
+      [
+        'bash -c "git push"', "sh -c 'git add -A && git push'", 'bash -lc "gh pr create --fill"',
+        "/bin/zsh -c 'gh pr new'", %q(bash -c "cd app && sh -c 'git push'"), 'eval "git push"',
+        'echo "$(gh pr create --fill)"', 'echo "opened `gh pr create --fill`"', "echo $(git push)",
+        "url=$(gh pr create --fill)", 'echo "$(echo $(git push))"', "git -C $(pwd) push", 'git -C "$(pwd)" push',
+        "eval git push", '"/opt/my tools/git" push', "bash -o pipefail -c 'git push'", '$(bash -c "git push")',
+        'bash -c "git \\"push\\""', "echo a\\ #b; git push", "printf '%s' ${label:-draft #1}; git push"
+      ].each { |command| expect(described_class.publishes?(command)).to be(true), command }
+    end
+
+    it "keeps quoted text that no shell runs as data" do
+      [
+        'bash -c "git status"', "sh -c 'echo git push'", 'echo "bash -c git push"', "git commit -m '$(git push)'",
+        'git commit -m "costs \\$(git push) literally"', 'git commit -m "x" --trailer "$(bin/agent-check stamp)"',
+        'git log --grep "(push)"', 'ssh host "git push"', 'echo "$(git status)"',
+        'git commit -m "Update docs" # see (git push)', 'git status # "$(git push)"', "git status # $(git push)",
+        %q(git commit -m "$(printf '%s' 'run `git push` later')"), "sh ./report.sh -c 'git push'", "sh -- -c 'git push'",
+        "git commit -m 'it'\\''s `git push`'", "\"/opt/my tools/thing\" push", "\"my\u0000 tool\" push", 'echo "unclosed $(git status',
+        'git commit -m "Update docs";# Example $(git push)', "git commit -m $'It\\'s safe to document $(git push)'"
+      ].each { |command| expect(described_class.publishes?(command)).to be(false), command }
     end
   end
 

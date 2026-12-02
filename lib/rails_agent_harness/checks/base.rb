@@ -68,9 +68,10 @@ module RailsAgentHarness
         File.file?(path) && File.executable?(path)
       end
 
-      # The checked files plus, when known, the files deleted since the merge base.
+      # The checked files plus, when known, every other path that differs from the merge base:
+      # deleted files and paths that changed type (a file replaced by a symlink).
       def touched_files
-        (files + Array(changes&.deleted)).uniq
+        (files + Array(changes&.all_paths) + Array(changes&.deleted)).uniq
       end
 
       def run(argv, **options)

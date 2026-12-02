@@ -36,7 +36,7 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
 
   it "fails when the change deletes an affected flow's test" do
     write_map(flow.merge("paths" => ["app/views/other/**/*"]))
-    changes = instance_double(RailsAgentHarness::ChangedFiles, deleted: ["spec/system/sign_in_spec.rb"])
+    changes = instance_double(RailsAgentHarness::ChangedFiles, all_paths: [], deleted: ["spec/system/sign_in_spec.rb"])
     result = described_class.new(root: root, config: config, profile: build_profile, files: [], runner: runner, changes: changes).call
 
     expect(result).to have_attributes(status: :fail, summary: "1 missing flow test")

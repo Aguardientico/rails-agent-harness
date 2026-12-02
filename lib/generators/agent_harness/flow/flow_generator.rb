@@ -19,6 +19,8 @@ module AgentHarness
       class_option :goal, type: :string, desc: "What the user wants and sees, in one sentence"
       class_option :paths, type: :array, default: [], desc: "Files behind the flow (globs or directories, comma-separated)"
 
+      SYSTEM_TEST_CASE = "test/application_system_test_case.rb"
+
       def self.exit_on_failure? = true
 
       def check_flow
@@ -26,6 +28,8 @@ module AgentHarness
         raise Thor::Error, "flow #{flow_id} already exists in #{RailsAgentHarness::FeatureMap::PATH}" if map&.flows&.any? { |flow| flow.id == flow_id }
         raise Thor::Error, "no test framework detected (RSpec or Minitest); install one before adding flows" if framework == :none
         raise Thor::Error, "#{test_path} already exists; add the flow to #{RailsAgentHarness::FeatureMap::PATH} by hand to reuse it" if File.exist?(File.join(destination_root, test_path)) || File.symlink?(File.join(destination_root, test_path))
+        raise Thor::Error, "system tests need Capybara, and Gemfile.lock doesn't have it; add gem \"capybara\" to the test group, run bundle install and try again" if capybara_missing?
+        raise Thor::Error, "spec/rails_helper.rb is missing; run bin/rails generate rspec:install and try again" if framework == :rspec && !File.file?(File.join(destination_root, "spec/rails_helper.rb"))
 
         candidate = RailsAgentHarness::FeatureMap.parse(updated_map)
         return if candidate.flows.any? { |flow| flow.id == flow_id }
@@ -37,6 +41,15 @@ module AgentHarness
 
       def add_flow
         create_file RailsAgentHarness::FeatureMap::PATH, updated_map, force: true
+      end
+
+      # New Rails 8.1 apps come without test/application_system_test_case.rb (Rails writes it
+      # with the first system test). An existing one is the app's and is left alone.
+      def create_system_test_case
+        return unless minitest?
+        return if File.exist?(File.join(destination_root, SYSTEM_TEST_CASE))
+
+        template "application_system_test_case.rb.tt", SYSTEM_TEST_CASE
       end
 
       def create_test
@@ -70,13 +83,37 @@ module AgentHarness
 
       def minitest? = framework == :minitest
 
+      def capybara_missing?
+        lockfile = File.join(destination_root, "Gemfile.lock")
+        File.file?(lockfile) && !File.read(lockfile, encoding: "UTF-8").match?(/^    capybara \(/)
+      end
+
       def test_path
         minitest? ? "test/system/#{file_path}_test.rb" : "spec/system/#{file_path}_spec.rb"
       end
 
+      # Splits a comma-separated list, keeping the commas of brace globs and character
+      # classes: "app/views/users/{new,edit}.html.erb" is one path.
+      def split_paths(value)
+        braces = 0
+        in_class = false
+        value.each_char.with_object([+""]) do |char, paths|
+          if in_class
+            in_class = char != "]"
+          elsif char == "["
+            in_class = true
+          elsif char == "{"
+            braces += 1
+          elsif char == "}" && braces.positive?
+            braces -= 1
+          end
+          (char == "," && braces.zero? && !in_class) ? paths << +"" : paths.last << char
+        end
+      end
+
       def entry
         flow = {"id" => flow_id, "name" => flow_name, "as" => options[:as], "goal" => goal,
-                "paths" => options[:paths].flat_map { |value| value.split(",") }.map(&:strip).reject(&:empty?), "tests" => [test_path]}
+                "paths" => options[:paths].flat_map { |value| split_paths(value) }.map(&:strip).reject(&:empty?), "tests" => [test_path]}
         YAML.dump([flow]).delete_prefix("---\n").gsub(/^/, "  ")
       end
     end

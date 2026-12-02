@@ -45,7 +45,7 @@ module RailsAgentHarness
       end
     end
 
-    def initialize(root:, config:, profile:, files:, added: nil, changes: nil, checks: Checks.registry, runner: CommandRunner.new(root))
+    def initialize(root:, config:, profile:, files:, added: nil, changes: nil, checks: Checks.default, runner: CommandRunner.new(root))
       @root = root
       @config = config
       @profile = profile

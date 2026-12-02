@@ -93,6 +93,58 @@ RSpec.describe RailsAgentHarness::Checks::TestHygiene do
       details: (1..6).map { |line| "#{file}:#{line}: #{retry_message}" })
   end
 
+  it "ignores retry options outside RSpec metadata, percent literals, heredocs and trailing comments" do
+    file = "spec/jobs/sync_job_spec.rb"
+    touch(root, file, <<~RUBY)
+      require "rails_helper" # require "rspec/retry" was removed
+      sidekiq_options retry: 5
+      expect(SyncJob.sidekiq_options).to include(retry: 3)
+      it("keeps the retries") { expect(job).to have_attributes(retry: 3) }
+      it "keeps the retries" do expect(options).to eq(:retry => 3) end
+      source = %q{sleep 1}
+      names = %w[sleep retry]
+      text = <<~TEXT
+        sleep 1
+        it "works", retry: 2
+      TEXT
+      job.sleep_time = 1
+      require "rails_helper"; expect(path).to eq("rspec/retry")
+      config.it "works", retry: 2
+      it "pending"; Worker.sidekiq_options retry: 5
+      def it(name, retry: 2) = name
+    RUBY
+
+    expect(check([file])).to have_attributes(status: :pass, details: [])
+  end
+
+  it "still flags sleeps in interpolation and retry metadata on groups" do
+    file = "spec/system/flaky_spec.rb"
+    touch(root, file, <<~'RUBY')
+      RSpec.describe "Flaky", retry: 3 do
+        puts "waited #{sleep 1}"
+        xit("works", retry: 2) { visit root_path }
+        it("works", {retry: 2}) { visit root_path }
+        it "works",
+          :js,
+          retry: 3 do
+          expect(retry: 4).to be_present
+        end
+        require("minitest/retry")
+      end
+    RUBY
+
+    expect(check([file])).to have_attributes(status: :fail, summary: "6 problems",
+      details: ["#{file}:1: #{retry_message}", "#{file}:2: #{sleep_message}", "#{file}:3: #{retry_message}",
+        "#{file}:4: #{retry_message}", "#{file}:7: #{retry_message}", "#{file}:10: #{retry_message}"])
+  end
+
+  it "reports a test file that can't be tokenized, without raising" do
+    touch(root, "spec/broken_spec.rb", "# encoding: no-such-encoding\nsleep 1\n")
+
+    expect(check(["spec/broken_spec.rb"])).to have_attributes(status: :fail, summary: "1 problem",
+      details: [a_string_starting_with("spec/broken_spec.rb: can't be read as Ruby (unknown encoding name")])
+  end
+
   it "checks the Gemfile for retry gems" do
     touch(root, "Gemfile", <<~RUBY)
       gem "rspec-retry"

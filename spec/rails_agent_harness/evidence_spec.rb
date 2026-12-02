@@ -102,6 +102,29 @@ RSpec.describe RailsAgentHarness::Evidence do
     end
   end
 
+  it "keeps only the running streaks of branches that still exist" do
+    with_git_repo do |root|
+      evidence = described_class.new(root)
+      failed = RailsAgentHarness::Runner::Report.new(results: [RailsAgentHarness::CheckResult.new(name: "tests", status: :fail)], files: [], duration: 0)
+      passed = RailsAgentHarness::Runner::Report.new(results: [RailsAgentHarness::CheckResult.new(name: "tests", status: :pass)], files: [], duration: 0)
+      write = ->(report) { evidence.write(report: report, fingerprint: "f", changes: changes(root), base_branch: "main")["failed_rounds_by_branch"] }
+
+      %w[one two].each do |branch|
+        git(root, "checkout", "-q", "-b", branch, "main")
+        write.call(failed)
+      end
+      expect(write.call(failed)).to eq("one" => 1, "two" => 2)
+      expect(write.call(passed)).to eq("one" => 1)
+      git(root, "checkout", "-q", "main")
+      git(root, "branch", "-q", "-D", "one")
+      expect(write.call(passed)).to eq({})
+      git(root, "checkout", "-q", "--detach")
+      expect(write.call(failed).values).to eq([1])
+      git(root, "checkout", "-q", "main")
+      expect(write.call(failed)).to eq("main" => 1)
+    end
+  end
+
   it "reports missing, failed, stale and current evidence" do
     with_git_repo do |root|
       evidence = described_class.new(root)

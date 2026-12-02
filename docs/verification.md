@@ -53,6 +53,11 @@ Path triggers include deletions. Content triggers scan only added lines in
 | Tasks and data scripts | `lib/tasks/`, paths starting with `db/seeds`, `script/` | |
 | Front end | `app/javascript/`, `app/assets/`, `app/components/`, `app/views/` | |
 
+The checklist items and their triggers are built into the gem; they are prompts
+for the reviewer, and an item that doesn't apply is answered as such. Rules
+specific to the app belong in `REVIEW.md`, which the app owns. Moving the
+checklist text into an app-editable file is left for a later change.
+
 ## Feature map and flow generator
 
 Use a top-level `flows` list. Each flow has a unique `id`, a `name` and a `goal`
@@ -83,9 +88,24 @@ The generator appends the entry and creates a failing test skeleton at
 `test/system/checkout_test.rb` for Minitest or `spec/system/checkout_spec.rb`
 with `driven_by(:rack_test)` otherwise. It rejects duplicate IDs. Keep `flows`
 last in block style when extending a populated map with the generator; when the
-new map would not parse, it writes nothing.
+new map would not parse, it writes nothing. Commas inside brace globs and
+character classes stay in the path: `--paths "app/views/users/{new,edit}.html.erb"`
+is one path.
 
-`flows` matches changed and deleted paths against `paths` or `tests`. It fails
+The Minitest skeleton inherits from `ApplicationSystemTestCase`. New Rails 8.1
+apps (8.1.2 and later) no longer come with `test/application_system_test_case.rb`,
+so the generator creates it with `driven_by :rack_test` when it is missing, as
+Rails' own system test generator does. An existing file is the app's and is left
+alone: if it drives headless Chrome, so do the flow tests. System tests need the
+`capybara` gem, which `rails new` adds to the test group unless system tests are
+skipped. The generator stops, without writing anything, when `Gemfile.lock` has
+no `capybara`, or when an RSpec app has no `spec/rails_helper.rb` (run
+`bin/rails generate rspec:install`). The packaged-gem smoke test runs both
+skeletons in a fresh Rails 8.1 app: each must fail on its own message, then pass
+through `bin/agent-check verify` once written.
+
+`flows` matches changed and deleted paths, and paths that changed type (a file
+replaced by a symlink), against `paths` or `tests`. It fails
 if any test file in an affected flow is missing and otherwise runs the unique
 test paths. If no flow matches, it skips and reports the number of existing
 unmapped user-facing files when applicable. `checks.flows.command`, else
@@ -95,11 +115,19 @@ test paths appended.
 ## Test hygiene and examples
 
 `test_hygiene` scans added lines in `spec/**/*.rb`, `test/**/*.rb` and `Gemfile`
-(whole selected files with `--files`). It skips full-line comments. It strips
-quoted strings and inline comments for `sleep` matching. Retry patterns include
-numeric `retry:` metadata, `:retry =>`, `RSpec::Retry`, `Minitest::Retry`,
-`rspec/retry`, `minitest/retry` and `Gemfile` declarations of `rspec-retry` or
-`minitest-retry`. Use Capybara waits, `travel_to`, `perform_enqueued_jobs` and
+(whole selected files with `--files`). Ruby files are tokenized, so strings,
+`%q{}` literals, heredocs and comments never count, while code interpolated in
+a string does. Retry patterns are numeric `retry:` or `:retry =>` metadata among
+the arguments of an RSpec example or group (`it`, `describe`, `context`,
+`scenario` and their `f`/`x` forms, on one line or several), `RSpec::Retry`,
+`Minitest::Retry`, requiring `rspec/retry` or `minitest/retry`, and `Gemfile`
+declarations of `rspec-retry` or `minitest-retry`. `retry:` elsewhere, such as
+`sidekiq_options retry: 5` or `have_attributes(retry: 3)`, is not flagged. The
+arguments are followed by tokens, not parsed: a `retry:` option of a method
+called among an example's arguments is flagged too, and a block passed inside
+them ends the search. A
+test file that can't be tokenized (an unknown `# encoding:`) is reported as a
+problem. Use Capybara waits, `travel_to`, `perform_enqueued_jobs` and
 stubbed HTTP. Give tests their own data.
 
 Use seeded `Random` and your existing test framework. Include the seed in failures.
@@ -151,7 +179,7 @@ or the executable is missing and no command override is set.
 | `fingerprint` | Full SHA-256 digest of the change |
 | `base_branch`, `base_resolved`, `on_base`, `merge_base`, `branch`, `head` | Base branch argument or setting, whether it resolved, whether it is the checked-out branch itself, comparison base, branch and HEAD at recording |
 | `verified_at` | UTC timestamp in ISO 8601 format |
-| `failed_rounds`, `failed_rounds_by_branch` | Current branch's failure streak and a map of streaks by branch |
+| `failed_rounds`, `failed_rounds_by_branch` | Current branch's failure streak and a map of the running streaks (above zero) of local branches that still exist, plus the current detached HEAD when it has one |
 | `files` | Number of files in the check report |
 | `checks` | Ordered array of `name`, `status` (`pass`, `fail`, `skip`) and `summary` objects. `summary` can be `null`. |
 
@@ -173,10 +201,17 @@ count, and switching branches preserves each branch's count. The CLI prints
 failed verify rounds or three failures of the same test. Tell a human what
 failed, what you tried and your best hypothesis.
 
+The evidence is a cooperative record, not a security boundary. It is a local,
+unsigned file: whoever can write `tmp/agent_harness/verification.json` can forge
+a passing record, and deleting it restarts the failed-round count (the gate then
+denies publishing for lack of evidence until `verify` passes again). Don't
+write or delete it by hand; CI, which runs the checks itself, is what a merge
+should depend on.
+
 ## Publishing and commit stamps
 
-For `git push` and `gh pr create`, the gate requires a clean tree and matching
-passing evidence. It checks `git diff HEAD` and non-ignored untracked paths,
+For `git push` and `gh pr create` (or its alias `gh pr new`), the gate requires
+a clean tree and matching passing evidence. It checks `git diff HEAD` and non-ignored untracked paths,
 excluding `tmp/agent_harness/`. The gate and `stamp` recompute the fingerprint
 using the record's `base_branch`, including a `verify --base` override.
 
@@ -190,15 +225,22 @@ using the record's `base_branch`, including a `verify --base` override.
 
 The four JSON adapters emit the denial on stdout and exit 0.
 Copilot reads `command` under `toolArgs`, whose type is `unknown` in the reference.
-The installed hook runner uses `bash`. Cursor's shell gate follows the documented
-`preToolUse` contract audited for file tools. A separate shell audit is pending.
-The hooks URL redirected to another host and could not be fetched on 2026-12-02.
+The installed hook runner uses `bash`. Cursor's shell gate was checked on
+2026-12-02 against the page that `cursor.com/docs/hooks` redirects to; it has
+not been run in a live Cursor session, so treat it as experimental.
 [Client audit](agent-clients.md#primary-clients).
 
 The gate compares local evidence, without running checks or inspecting the refs
 the command will publish. A command line that commits and pushes at once is
 blocked, because the tree is dirty when the hook runs: commit first, then push. Its heuristics see only the shell command line.
-Scripts, MCP tools and the web UI can publish outside that check. The gate is
+They follow the commands a shell would run from it: separators, groups, command
+substitutions (also inside double quotes) and the script passed to `sh -c`,
+`bash -c` (zsh, dash, ksh) or `eval`. Quoted text that no shell runs, such as a
+commit message, and shell comments are ignored. Quotes nested inside a
+substitution that is itself inside double quotes (`"$(git -C "$dir" push)"`),
+heredocs, shell variables and aliases that expand to
+a publishing command, script files, MCP tools and the web UI can publish outside
+that check. The gate is
 designed to fail open on unsupported input or inspection errors. Runtime hook
 failures remain subject to client policy. `guards.pull_request.enabled: false`
 disables the gate. CI remains the gate for merging. Use `bin/agent-check verify`

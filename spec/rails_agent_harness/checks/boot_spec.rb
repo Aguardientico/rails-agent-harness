@@ -43,11 +43,25 @@ RSpec.describe RailsAgentHarness::Checks::Boot do
 
   it "runs for a change that only deletes app files" do
     touch(root, "bin/rails", executable: true)
-    changes = instance_double(RailsAgentHarness::ChangedFiles, deleted: ["app/models/legacy.rb"])
+    changes = instance_double(RailsAgentHarness::ChangedFiles, all_paths: [], deleted: ["app/models/legacy.rb"])
     result = described_class.new(root: root, config: config, profile: build_profile, files: [], runner: runner, changes: changes).call
 
     expect(result.status).to eq(:pass)
     expect(runner.calls).to eq([%w[bin/rails zeitwerk:check]])
+  end
+
+  it "runs when an app file only changed type" do
+    touch(root, "bin/rails", executable: true)
+    with_git_repo("app/models/user.rb" => "class User; end\n") do |repo|
+      File.delete(File.join(repo, "app/models/user.rb"))
+      File.symlink("nowhere.rb", File.join(repo, "app/models/user.rb"))
+      changes = RailsAgentHarness::ChangedFiles.new(repo, base_branch: "main")
+      result = described_class.new(root: root, config: config, profile: build_profile, files: changes.list, runner: runner, changes: changes).call
+
+      expect(changes.list).to be_empty
+      expect(result.status).to eq(:pass)
+      expect(runner.calls).to eq([%w[bin/rails zeitwerk:check]])
+    end
   end
 
   it "skips without an executable bin/rails when no command is configured" do

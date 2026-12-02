@@ -38,6 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `bin/rails g agent_harness:flow` works in new Rails 8.1 Minitest apps, which since 8.1.2 no
+  longer come with `test/application_system_test_case.rb`: the generator creates it with
+  `driven_by :rack_test` when missing, so the skeleton fails on its own message, not with
+  `LoadError`. It stops when `Gemfile.lock` has no `capybara` or an RSpec app has no
+  `spec/rails_helper.rb`, and keeps the commas of brace globs in `--paths`. The smoke test now
+  runs the generated Minitest and RSpec flow tests in a fresh Rails 8.1 app, and CI runs it on
+  Rails 8.1 (required) and Rails main (allowed to fail).
+- The publishing gate also catches `gh pr new`, the script passed to `sh -c`, `bash -c` or
+  `eval`, and command substitutions, including those inside double quotes.
+- `test_hygiene` tokenizes Ruby, so strings, heredocs and comments never count, and `retry:`
+  only counts as RSpec example or group metadata (`sidekiq_options retry: 5` is fine).
+- `boot` and `flows` also run when a path only changed type (a file replaced by a symlink).
+- `failed_rounds_by_branch` keeps only the running streaks of branches that still exist.
+- `Runner.new` runs the fast checks by default; `boot` and `flows` stay verify-only.
+
 - Resolve Codex hook commands from the git root and patch paths from the session
   directory; use Gemini's project root for its hook commands. Emit explicit Cursor
   pre-tool and Codex Stop allow JSON, and preserve Gemini tool results when adding

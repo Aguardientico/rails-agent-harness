@@ -76,13 +76,21 @@ RSpec.describe ".github/workflows/ci.yml" do
     )
   end
 
-  it "installs the packaged gem into a fresh Rails main app on Ruby 4.0" do
+  it "installs the packaged gem into fresh Rails 8.1 and Rails main apps on Ruby 4.0" do
     smoke = workflow["jobs"]["smoke"]
     setup = smoke["steps"].find { |step| step["uses"] == "ruby/setup-ruby@v1" }
 
-    expect(smoke["env"]).to eq("RAILS_VERSION" => "main")
+    expect(smoke["strategy"]["matrix"]).to eq("rails" => ["8.1"], "experimental" => [false], "include" => [{"rails" => "main", "experimental" => true}])
+    expect(smoke["continue-on-error"]).to eq("${{ matrix.experimental }}")
+    expect(smoke["env"]).to eq("RAILS_VERSION" => "${{ matrix.rails }}")
     expect(setup["with"]).to eq("ruby-version" => "4.0")
     expect(smoke["steps"].map { |step| step["run"] }).to include("script/smoke_packaged_gem")
+  end
+
+  it "runs the generated flow tests of both frameworks in the smoke app" do
+    script = File.read(File.join(DummyAppHelper::GEM_ROOT, "script/smoke_packaged_gem"))
+
+    expect(script).to include("bin/rails test", "bundle exec rspec", "rspec:install", "failed == %w[tests flows]", "failed.empty?")
   end
 
   it "only tests Ruby versions the gemspec allows" do

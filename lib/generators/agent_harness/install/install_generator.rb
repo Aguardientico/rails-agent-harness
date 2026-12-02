@@ -6,6 +6,7 @@ require "json"
 require "rails/generators"
 require "rails_agent_harness"
 require "rails_agent_harness/app_detector"
+require "rails_agent_harness/feature_map"
 require "rails_agent_harness/installation"
 
 module AgentHarness
@@ -16,7 +17,7 @@ module AgentHarness
       MARKED_BLOCK = /#{Regexp.escape(BEGIN_MARKER)}.*?#{Regexp.escape(END_MARKER)}\n?/m
       MARKER = /#{Regexp.escape(BEGIN_MARKER)}|#{Regexp.escape(END_MARKER)}/
 
-      # Our Claude Code hook entries, by event. The command identifies an entry when merging.
+      # Our Claude Code hook entries (a list per event). The command identifies an entry when merging.
       CLAUDE_HOOKS = JSON.parse(File.read(File.expand_path("templates/clients.json", __dir__))).fetch("claude_hooks").freeze
 
       # .gitignore lines that already ignore the root .claude/settings.local.json. The last one is
@@ -34,13 +35,13 @@ module AgentHarness
       source_root File.expand_path("templates", __dir__)
 
       desc "Writes AGENTS.md, config/agent_harness.yml and bin/agent-check tuned to this app's stack, " \
-        "wires native client hooks and portable skills, and adds /.claude/settings.local.json to " \
-        ".gitignore. Never touches CLAUDE.md."
+        "wires native client hooks and portable skills, seeds REVIEW.md and the feature map when missing, " \
+        "and adds /.claude/settings.local.json to .gitignore. Never touches CLAUDE.md."
 
       class_option :skip_claude_hooks, type: :boolean, default: false,
         desc: "Don't add bin/agent-check hooks to .claude/settings.json"
       class_option :skip_skills, type: :boolean, default: false,
-        desc: "Don't write client rails-review skills"
+        desc: "Don't write client rails-review and rails-verify skills"
       class_option :force_client_files, type: :boolean, default: false,
         desc: "Replace generated skills and Aider config without overwriting agent_harness.yml"
       class_option :skip_client_hooks, type: :boolean, default: false,
@@ -60,6 +61,16 @@ module AgentHarness
 
       def create_agents_md
         upsert_marked_block "AGENTS.md", agents_md
+      end
+
+      # Review rules and the feature map belong to the app: written once, never overwritten
+      # (not even with --force), and not checked by verify-install.
+      def create_review_policy
+        seed_file "REVIEW.md", "REVIEW.md.tt"
+      end
+
+      def create_feature_map
+        seed_file RailsAgentHarness::FeatureMap::PATH, "agent_harness_features.yml.tt"
       end
 
       def note_claude_md
@@ -97,15 +108,13 @@ module AgentHarness
         create_file path, "#{existing}#{separator}/.claude/settings.local.json\n", force: true
       end
 
-      # The skill is fully owned by the gem (no markers): an existing, different file is kept
+      # Skills are fully owned by the gem (no markers): an existing, different file is kept
       # unless --force, without Thor's interactive prompt (which overwrites on EOF, e.g. when an
       # agent runs the generator).
-      def create_review_skill
+      def create_skills
         return if options[:skip_skills]
 
-        client_manifest.fetch("skills").each do |path|
-          write_owned_file(path, render_template("skills/rails-review/SKILL.md.tt"))
-        end
+        skill_files.each { |path, content| write_owned_file(path, content) }
       end
 
       def configure_clients
@@ -123,8 +132,7 @@ module AgentHarness
         files = client_manifest.fetch("owned_files").transform_values { |content| Digest::SHA256.hexdigest(content) }
         files["bin/agent-check"] = Digest::SHA256.hexdigest(render_template("bin/agent-check.tt"))
         unless options[:skip_skills]
-          digest = Digest::SHA256.hexdigest(render_template("skills/rails-review/SKILL.md.tt"))
-          client_manifest.fetch("skills").each { |path| files[path] = digest }
+          skill_files.each { |path, content| files[path] = Digest::SHA256.hexdigest(content) }
         end
         instructions = (instruction_paths + ["AGENTS.md"]).to_h do |path|
           [path, RailsAgentHarness::Installation.instruction_digest(File.read(File.join(destination_root, path), encoding: "UTF-8"))]
@@ -136,8 +144,8 @@ module AgentHarness
           end
         end
         unless options[:skip_claude_hooks]
-          hooks[".claude/settings.json"] = CLAUDE_HOOKS.transform_values do |group|
-            [group.fetch("hooks").first.fetch("command")[%r{bin/agent-check hook [\w-]+}]]
+          hooks[".claude/settings.json"] = CLAUDE_HOOKS.transform_values do |entries|
+            entries.map { |entry| entry.fetch("hooks").first.fetch("command")[%r{bin/agent-check hook [\w-]+}] }
           end
         end
         contents = {"version" => 1, "files" => files, "instructions" => instructions, "hooks" => hooks, "required" => ["config/agent_harness.yml"]}
@@ -163,13 +171,29 @@ module AgentHarness
 
         say "Next steps:"
         say "  1. Review AGENTS.md and config/agent_harness.yml."
-        say "  2. Commit #{generated_files.join(", ")}."
+        say "  2. Write the review rules in REVIEW.md and the user flows in #{RailsAgentHarness::FeatureMap::PATH}"
+        say "     (bin/rails g agent_harness:flow NAME adds a flow and its system test)."
+        say "  3. Commit #{generated_files.join(", ")}."
       end
 
       private
 
       def client_manifest
         @client_manifest ||= JSON.parse(File.read(File.join(self.class.source_root, "clients.json")))
+      end
+
+      # path => rendered content, for every skill in every client skill directory.
+      def skill_files
+        @skill_files ||= client_manifest.fetch("skills").flat_map do |name|
+          content = render_template("skills/#{name}/SKILL.md.tt")
+          client_manifest.fetch("skill_dirs").map { |dir| ["#{dir}/#{name}/SKILL.md", content] }
+        end.to_h
+      end
+
+      def seed_file(path, template_path)
+        return say_status(:exists, "#{path} (kept; owned by the app)", :blue) if app_file?(path)
+
+        create_file path, render_template(template_path)
       end
 
       def write_owned_file(path, content)
@@ -229,9 +253,9 @@ module AgentHarness
 
       # The files this run manages, for the summary.
       def generated_files
-        files = ["AGENTS.md", "config/agent_harness.yml", "bin/agent-check", ".gitignore"]
+        files = ["AGENTS.md", "config/agent_harness.yml", "bin/agent-check", ".gitignore", "REVIEW.md", RailsAgentHarness::FeatureMap::PATH]
         files << ".claude/settings.json" unless options[:skip_claude_hooks]
-        files += client_manifest.fetch("skills") unless options[:skip_skills]
+        files += skill_files.keys unless options[:skip_skills]
         files += instruction_paths + ["config/agent_harness_clients.json", ".aider.agent-harness.yml"]
         files += client_manifest.fetch("clients").values.map { |client| client.fetch("path") } unless options[:skip_client_hooks]
         files
@@ -296,21 +320,23 @@ module AgentHarness
         end
 
         migrated = false
-        entries.each do |event, entry|
-          command = entry.fetch("hooks").first.fetch("command")
-          legacy = command[/"\$\{CLAUDE_PROJECT_DIR\}"\/bin\/agent-check hook [\w-]+/]
-          hooks[event].each do |group|
-            next unless group.is_a?(Hash) && group["hooks"].is_a?(Array)
+        entries.each do |event, list|
+          list.each do |entry|
+            command = entry.fetch("hooks").first.fetch("command")
+            legacy = command[/"\$\{CLAUDE_PROJECT_DIR\}"\/bin\/agent-check hook [\w-]+/]
+            hooks[event].each do |group|
+              next unless group.is_a?(Hash) && group["hooks"].is_a?(Array)
 
-            group["hooks"].each do |hook|
-              next unless hook.is_a?(Hash) && hook["command"] == legacy
+              group["hooks"].each do |hook|
+                next unless hook.is_a?(Hash) && hook["command"] == legacy
 
-              hook["command"] = command
-              migrated = true
+                hook["command"] = command
+                migrated = true
+              end
             end
           end
         end
-        added = entries.reject { |event, entry| hook_command?(hooks[event], entry) }
+        added = entries.flat_map { |event, list| list.reject { |entry| hook_command?(hooks[event], entry) }.map { |entry| [event, entry] } }
         return say_status(:identical, path, :blue) if added.empty? && !migrated
 
         added.each { |event, entry| hooks[event] << entry }
@@ -339,6 +365,12 @@ module AgentHarness
       # rails-review skill and the AGENTS.md review section so they can't drift.
       def review_partial(name)
         render_template("shared/_rails_review_#{name}.md.tt").strip
+      end
+
+      # A rendered templates/shared/_verification_<name>.md.tt partial, shared by the
+      # rails-verify skill and the AGENTS.md verification section.
+      def verification_partial(name)
+        render_template("shared/_verification_#{name}.md.tt").strip
       end
 
       # A template (relative to source_root, or absolute) rendered with ERB in this generator's

@@ -31,10 +31,50 @@ module RailsAgentHarness
       @added ||= existing(git_paths("diff", "--relative", "--name-only", "-z", "--diff-filter=A", merge_base) + untracked)
     end
 
-    # `git merge-base HEAD <base>`, then against `origin/<base>`; HEAD when neither resolves
-    # (e.g. on the base branch without a remote), or the empty tree before the first commit.
+    # Every path that differs from the merge base (added, copied, modified, renamed or changed
+    # type) or is untracked, without filtering out symlinks or missing targets.
+    def all_paths
+      @all_paths ||= (git_paths("diff", "--relative", "--name-only", "-z", "--diff-filter=ACMRT", merge_base) + untracked).uniq.sort
+    end
+
+    # Tracked files deleted since the merge base (renamed files count under their old name).
+    def deleted
+      @deleted ||= git_paths("diff", "--relative", "--name-only", "-z", "--no-renames", "--diff-filter=D", merge_base).uniq.sort
+    end
+
+    # The lines of `path` added since the merge base, as [line number, text] pairs. Every line
+    # of an untracked file counts as added.
+    def added_lines(path)
+      full_path = File.join(@root, path)
+      return [] unless File.file?(full_path)
+
+      if untracked.include?(path)
+        return RailsAgentHarness.utf8(File.binread(full_path)).lines.each_with_index.map { |line, index| [index + 1, line.chomp] }
+      end
+
+      number = 0
+      git_output("diff", "--relative", "--no-color", "--no-ext-diff", "-U0", merge_base, "--", path).lines.filter_map do |line|
+        if (hunk = line[/\A@@ -\S+ \+(\d+)/, 1])
+          number = hunk.to_i
+          nil
+        elsif line.start_with?("+") && !line.start_with?("+++")
+          number += 1
+          [number - 1, line.delete_prefix("+").chomp]
+        end
+      end
+    end
+
+    # The base branch ref that resolved (`main` or `origin/main`), or nil.
+    def base_ref
+      return @base_ref if defined?(@base_ref)
+
+      @base_ref = [@base_branch, "origin/#{@base_branch}"].find { |base| git("merge-base", "HEAD", base) }
+    end
+
+    # `git merge-base HEAD <base>`, then against `origin/<base>`; the HEAD commit when neither
+    # resolves (e.g. on the base branch without a remote), or the empty tree before the first commit.
     def merge_base
-      @merge_base ||= base_merge_base || (git("rev-parse", "--verify", "--quiet", "HEAD") ? "HEAD" : EMPTY_TREE)
+      @merge_base ||= base_merge_base || git("rev-parse", "--verify", "--quiet", "HEAD")&.strip || EMPTY_TREE
     end
 
     # Whether the base branch (or origin/<base>) resolved, i.e. #merge_base didn't fall back.
@@ -53,7 +93,7 @@ module RailsAgentHarness
     end
 
     def untracked
-      git_paths("ls-files", "--others", "--exclude-standard", "-z")
+      @untracked ||= git_paths("ls-files", "--others", "--exclude-standard", "-z")
     end
 
     def existing(paths)
@@ -61,7 +101,11 @@ module RailsAgentHarness
     end
 
     def git_paths(*args)
-      git!(*args) { |output| raise Error, "git #{args.join(" ")} failed: #{output.strip}" }.split("\0")
+      git_output(*args).split("\0")
+    end
+
+    def git_output(*args)
+      git!(*args) { |output| raise Error, "git #{args.join(" ")} failed: #{output.strip}" }
     end
 
     # Output of a successful git command, or nil.

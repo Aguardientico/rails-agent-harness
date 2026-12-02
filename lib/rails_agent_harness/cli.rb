@@ -10,17 +10,23 @@ require "rails_agent_harness/guards/migration_guard"
 require "rails_agent_harness/paths"
 require "rails_agent_harness/runner"
 require "rails_agent_harness/client_hook"
+require "rails_agent_harness/evidence"
 require "rails_agent_harness/installation"
+require "rails_agent_harness/pull_request_gate"
+require "rails_agent_harness/review_context"
 
 module RailsAgentHarness
   # `bin/agent-check`. Never loads Rails or the host app.
   #
-  #   bin/agent-check [options]      check the change set; exit 0 (pass) or 1 (failure)
-  #   bin/agent-check hook EVENT     Claude Code hook: exit 0 (pass, skip or bad input),
-  #                                  2 (check failure, report on stderr) or 1 (harness error)
+  #   bin/agent-check [options]          check the change set; exit 0 (pass) or 1 (failure)
+  #   bin/agent-check verify [options]   every check, including the slow ones, then write the evidence
+  #   bin/agent-check stamp              print a commit trailer for passing, current evidence
+  #   bin/agent-check review-context     review rules from the base branch and a checklist for the diff
+  #   bin/agent-check hook EVENT         Claude Code hook: exit 0 (pass, skip or bad input),
+  #                                      2 (check failure, report on stderr) or 1 (harness error)
   class CLI
     # Hook event (as passed on the command line) => method handling it.
-    HOOKS = {"pre-tool-use" => :pre_tool_use_hook, "post-tool-use" => :post_tool_use_hook, "stop" => :stop_hook}
+    HOOKS = {"pre-tool-use" => :pre_tool_use_hook, "pre-shell" => :pre_shell_hook, "post-tool-use" => :post_tool_use_hook, "stop" => :stop_hook}
 
     # `root` is the app directory; the generated binstub passes its own app so the right app is
     # checked even when it lives in a subdirectory of a larger repository.
@@ -46,6 +52,9 @@ module RailsAgentHarness
         @stdout.puts(problems.empty? ? "agent-check: installation verified" : problems.join("\n"))
         return problems.empty? ? 0 : 1
       end
+      return stamp if argv == ["stamp"]
+      return review_context(argv.drop(1)) if argv.first == "review-context"
+      return verify(argv.drop(1)) if argv.first == "verify"
 
       check(argv)
     rescue => e
@@ -80,21 +89,88 @@ module RailsAgentHarness
         files = changes.list
         added = changes.added
       end
-      report = runner(config, files, options[:only], added: added).call
+      report = runner(config, files, options[:only], added: added, changes: options[:files] ? nil : changes).call
       @stdout.puts report.to_s(max_lines: config.max_output_lines, verbose: options[:verbose])
       report.failed? ? 1 : 0
     end
 
-    def parse_options(argv)
+    # Every check on the change set, the slow ones included, then the evidence file. Evidence
+    # is only written when no file changed while the checks ran.
+    def verify(argv)
+      options = parse_options(argv, verify: true)
+      return options if options.is_a?(Integer)
+
+      config = Configuration.load(root)
+      base = options[:base] || config.base_branch
+      changes = ChangedFiles.new(root, base_branch: base)
+      warn_unresolved_base(changes, options[:base]) if options[:base]
+      before = Evidence.fingerprint(root, changes)
+      report = runner(config, changes.list, Checks.registry.map(&:check_name), added: changes.added, changes: changes).call
+      @stdout.puts report.to_s(max_lines: config.max_output_lines, verbose: options[:verbose])
+      if Evidence.fingerprint(root, ChangedFiles.new(root, base_branch: base)) != before
+        @stdout.puts "agent-check verify: files changed while the checks ran; no evidence written. Run bin/agent-check verify again."
+        return 1
+      end
+
+      record = Evidence.new(root).write(report: report, fingerprint: before, changes: changes, base_branch: base)
+      if !record["base_resolved"] || record["on_base"]
+        @stdout.puts "agent-check verify: warning: this ran on #{base} itself or without it, so it checked only uncommitted changes; " \
+          "the publishing gate and stamp need a verify on a branch made from #{base}."
+      end
+      if report.failed?
+        @stdout.puts "agent-check verify: failed round #{record["failed_rounds"]} of #{Evidence::ROUNDS_LIMIT}."
+        if record["failed_rounds"] >= Evidence::ROUNDS_LIMIT
+          @stdout.puts "STOP: #{record["failed_rounds"]} verification rounds in a row failed. Don't try another fix on your own: " \
+            "tell a human what fails, what you tried and your best hypothesis, and ask how to continue."
+        end
+        return 1
+      end
+
+      @stdout.puts "agent-check verify: evidence written to #{Evidence::PATH} (fingerprint #{before[0, 12]}). " \
+        "Optional commit stamp: git commit --trailer \"$(bin/agent-check stamp)\""
+      0
+    end
+
+    def stamp
+      evidence = Evidence.new(root)
+      status = evidence.status(Configuration.load(root).base_branch)
+      unless status.ok
+        @stderr.puts "agent-check stamp: #{status.message}"
+        return 1
+      end
+
+      @stdout.puts evidence.trailer(Evidence.load(root))
+      0
+    end
+
+    def review_context(argv)
+      options = {}
+      OptionParser.new do |opts|
+        opts.on("--base BRANCH") { |base| options[:base] = base }
+      end.parse!(argv)
+      return usage_error("unexpected argument: #{argv.join(" ")}") if argv.any?
+
+      @stdout.print ReviewContext.new(root: root, base_branch: options[:base] || Configuration.load(root).base_branch).to_s
+      0
+    rescue OptionParser::ParseError => e
+      usage_error(e.message)
+    end
+
+    def parse_options(argv, verify: false)
       options = {}
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: bin/agent-check [options]\n       bin/agent-check hook #{HOOKS.keys.join("|")}\n       bin/agent-check client-hook CLIENT pre|post|stop\n       bin/agent-check verify-install"
+        opts.banner = "Usage: bin/agent-check [options]\n       bin/agent-check verify [--base BRANCH] [--verbose]\n       bin/agent-check stamp\n       " \
+          "bin/agent-check review-context [--base BRANCH]\n       bin/agent-check hook #{HOOKS.keys.join("|")}\n       " \
+          "bin/agent-check client-hook CLIENT #{ClientHook::PHASES.join("|")}\n       bin/agent-check verify-install"
         opts.separator ""
-        opts.separator "Runs fast checks (#{Checks.registry.map(&:check_name).join(", ")}) on the files changed since the merge base."
+        opts.separator "Runs fast checks (#{Checks.default.map(&:check_name).join(", ")}) on the files changed since the merge base."
+        opts.separator "verify also runs #{Checks.registry.select(&:verify_only?).map(&:check_name).join(", ")} and writes #{Evidence::PATH}."
         opts.separator "Exit status: 0 when nothing failed, 1 otherwise."
         opts.separator ""
-        opts.on("--only CHECKS", Array, "Run only these checks (comma-separated)") { |names| options[:only] = names }
-        opts.on("--files FILES", Array, "Check these files instead of the changed files") { |files| options[:files] = files }
+        unless verify
+          opts.on("--only CHECKS", Array, "Run only these checks (comma-separated)") { |names| options[:only] = names }
+          opts.on("--files FILES", Array, "Check these files instead of the changed files") { |files| options[:files] = files }
+        end
         opts.on("--base BRANCH", "Branch to diff against (default: base_branch in config)") { |base| options[:base] = base }
         opts.on("--verbose", "Don't truncate check output") { options[:verbose] = true }
         opts.on("--version", "Print the version") do
@@ -158,6 +234,20 @@ module RailsAgentHarness
       2
     end
 
+    # Before Bash: block `git push` and `gh pr create` until bin/agent-check verify has passed on
+    # this exact change. Reads the evidence file; never runs the checks.
+    def pre_shell_hook(payload)
+      tool_input = payload["tool_input"]
+      command = tool_input["command"] if tool_input.is_a?(Hash)
+      return 0 unless command.is_a?(String)
+
+      message = PullRequestGate.new(root: root).check(command)
+      return 0 unless message
+
+      @stderr.puts message
+      2
+    end
+
     # After Write/Edit: RuboCop on the edited file only, to stay fast.
     def post_tool_use_hook(payload)
       tool_input = payload["tool_input"]
@@ -179,7 +269,7 @@ module RailsAgentHarness
 
       config = Configuration.load(root)
       changes = ChangedFiles.new(root, base_branch: config.base_branch)
-      report_hook(runner(config, changes.list, nil, added: changes.added).call, config)
+      report_hook(runner(config, changes.list, nil, added: changes.added, changes: changes).call, config)
     end
 
     # Exit 2 with the report on stderr (Claude Code feeds it back to the model) on failure.
@@ -206,9 +296,9 @@ module RailsAgentHarness
       0
     end
 
-    def runner(config, files, only, added: nil)
-      checks = only ? only.map { |name| Checks.find(name) } : Checks.registry
-      Runner.new(root: root, config: config, profile: AppDetector.new(root).detect, files: files, added: added, checks: checks)
+    def runner(config, files, only, added: nil, changes: nil)
+      checks = only ? only.map { |name| Checks.find(name) } : Checks.default
+      Runner.new(root: root, config: config, profile: AppDetector.new(root).detect, files: files, added: added, changes: changes, checks: checks)
     end
 
     # The project root: the one passed to .start, else $CLAUDE_PROJECT_DIR, else the git top

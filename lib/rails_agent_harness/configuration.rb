@@ -16,11 +16,15 @@ module RailsAgentHarness
       "checks" => {
         "rubocop" => {"enabled" => true, "command" => nil},
         "brakeman" => {"enabled" => true, "command" => nil},
-        "tests" => {"enabled" => true, "command" => nil}
+        "tests" => {"enabled" => true, "command" => nil},
+        "test_hygiene" => {"enabled" => true},
+        "boot" => {"enabled" => true, "command" => nil},
+        "flows" => {"enabled" => true, "command" => nil}
       },
       "guards" => {
         "migrations" => {"enabled" => true},
-        "schema" => {"enabled" => true}
+        "schema" => {"enabled" => true},
+        "pull_request" => {"enabled" => true}
       }
     }
 

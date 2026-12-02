@@ -7,17 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
 - Install portable rails-review skills and native hooks for Codex CLI, Copilot
   harness (VS Code and coding agent), Cursor Agent and Gemini CLI alongside Claude.
 - Add Cline, Roo, Amp and JetBrains instruction/skill adapters and an opt-in Aider
   auto-test configuration, a client manifest and installation digest verification.
-
-### Added
-
 - `bin/rails g agent_harness:install` adds `/.claude/settings.local.json` to `.gitignore`
   (also with `--skip-claude-hooks` and `--skip-skills`), keeping existing entries and an
   existing rule for it (`.claude/settings.local.json`, `/.claude/settings.local.json` or
   `**/.claude/settings.local.json`).
+- Install the `rails-verify` skill and verification instructions. Seed `REVIEW.md`
+  and `config/agent_harness_features.yml` when missing.
+- `bin/rails g agent_harness:flow` adds a user flow and a failing system test skeleton
+  for RSpec or Minitest.
+- `bin/agent-check verify` runs the boot and affected flow tests alongside the fast
+  checks, records a fingerprint and reports consecutive failed rounds. `stamp`
+  prints a commit trailer from current passing evidence.
+- `bin/agent-check review-context` reads the base branch's `REVIEW.md`, flags
+  changed review and check configuration files and prints a diff-driven checklist.
+- `test_hygiene` flags sleeps and retries added to tests and retry gems in `Gemfile`.
+- Shell hooks for Claude Code, Codex CLI, Copilot, Cursor and Gemini CLI gate
+  `git push` and `gh pr create` on a clean tree and current passing evidence.
+
+### Changed
+
+- The packaged `clients.json` manifest lists `skill_dirs` and `skills`, with a
+  list of Claude hook entries per event.
+- Re-record the demo transcript with the current generated files and check output.
 
 ### Fixed
 

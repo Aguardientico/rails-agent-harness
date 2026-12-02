@@ -6,7 +6,8 @@ module RailsAgentHarness
   module Checks
     # A check gets the project root, the loaded Configuration, the AppProfile, the files to
     # look at (root-relative), a CommandRunner and, when known, the files added since the merge
-    # base (`added`, nil otherwise), and returns a CheckResult from #call.
+    # base (`added`) and the ChangedFiles they came from (`changes`), nil otherwise, and returns
+    # a CheckResult from #call.
     class Base
       class << self
         # The check's name in output, `--only` and config/agent_harness.yml. (Not `name`,
@@ -14,17 +15,25 @@ module RailsAgentHarness
         def check_name(value = nil)
           value ? @check_name = value : @check_name
         end
+
+        # Slow checks that only `bin/agent-check verify` (or `--only`) runs, never hooks.
+        def verify_only!
+          @verify_only = true
+        end
+
+        def verify_only? = @verify_only == true
       end
 
-      attr_reader :root, :config, :profile, :files, :runner, :added
+      attr_reader :root, :config, :profile, :files, :runner, :added, :changes
 
-      def initialize(root:, config:, profile:, files:, runner:, added: nil)
+      def initialize(root:, config:, profile:, files:, runner:, added: nil, changes: nil)
         @root = root.to_s
         @config = config
         @profile = profile
         @files = files
         @runner = runner
         @added = added
+        @changes = changes
       end
 
       def name = self.class.check_name
@@ -57,6 +66,11 @@ module RailsAgentHarness
       def executable?(relative)
         path = File.join(root, relative)
         File.file?(path) && File.executable?(path)
+      end
+
+      # The checked files plus, when known, the files deleted since the merge base.
+      def touched_files
+        (files + Array(changes&.deleted)).uniq
       end
 
       def run(argv, **options)

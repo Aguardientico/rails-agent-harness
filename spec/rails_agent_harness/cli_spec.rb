@@ -139,7 +139,8 @@ RSpec.describe RailsAgentHarness::CLI do
 
     it "prints help and the version" do
       expect(run_cli("--help")).to eq(0)
-      expect(stdout.string).to include("Usage: bin/agent-check [options]", "--only CHECKS", "hook pre-tool-use|post-tool-use|stop")
+      expect(stdout.string).to include("Usage: bin/agent-check [options]", "--only CHECKS", "hook pre-tool-use|pre-shell|post-tool-use|stop",
+        "bin/agent-check verify [--base BRANCH]", "bin/agent-check stamp", "bin/agent-check review-context", "client-hook CLIENT pre|gate|post|stop")
 
       expect(run_cli("--version")).to eq(0)
       expect(stdout.string).to eq("agent-check #{RailsAgentHarness::VERSION}\n")
@@ -337,6 +338,116 @@ RSpec.describe RailsAgentHarness::CLI do
     it "checks changed files with non-ASCII names on stop" do
       expect(run_hook("stop", {"stop_hook_active" => false})).to eq(0), stderr.string
       expect(calls.first).to eq(["rubocop", %w[app/models/café.rb config/application.rb]])
+    end
+  end
+
+  describe "verify" do
+    def slow_check(name, status)
+      fake_check(name, status).tap { |klass| klass.verify_only! }
+    end
+
+    before do
+      touch(root, ".gitignore", "/tmp/\n")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "ignore tmp")
+      git(root, "checkout", "-q", "-b", "feature")
+      touch(root, "app/models/post.rb", "class Post\nend\n")
+    end
+
+    def evidence = JSON.parse(File.read(File.join(root, RailsAgentHarness::Evidence::PATH)))
+
+    it "runs the verify-only checks that plain runs and hooks skip, and writes passing evidence" do
+      use_checks(fake_check("rubocop", :pass), slow_check("flows", :pass))
+
+      expect(run_cli).to eq(0)
+      expect(calls.map(&:first)).to eq(%w[rubocop])
+      expect(run_cli("verify")).to eq(0)
+      expect(calls.map(&:first)).to eq(%w[rubocop rubocop flows])
+      expect(stdout.string).to include("agent-check: PASS (rubocop, flows)", "evidence written to tmp/agent_harness/verification.json", "bin/agent-check stamp")
+      expect(evidence).to include("passed" => true, "failed_rounds" => 0, "branch" => "feature", "files" => 1)
+      expect(evidence["checks"].map { |check| check["name"] }).to eq(%w[rubocop flows])
+    end
+
+    it "counts failed rounds and tells the agent to stop and ask a human after the third" do
+      use_checks(slow_check("flows", :fail))
+
+      2.times { expect(run_cli("verify")).to eq(1) }
+      expect(stdout.string).to include("failed round 2 of 3")
+      expect(stdout.string).not_to include("STOP")
+      expect(run_cli("verify")).to eq(1)
+      expect(stdout.string).to include("failed round 3 of 3", "STOP: 3 verification rounds in a row failed", "ask how to continue")
+    end
+
+    it "writes no evidence when files change while the checks run" do
+      path = File.join(root, "app/models/post.rb")
+      editing = Class.new(RailsAgentHarness::Checks::Base) do
+        check_name "flows"
+        define_method(:call) do
+          File.write(path, "class Post; def x; end; end\n")
+          pass
+        end
+      end
+      use_checks(editing)
+
+      expect(run_cli("verify")).to eq(1)
+      expect(stdout.string).to include("files changed while the checks ran; no evidence written")
+      expect(File).not_to exist(File.join(root, RailsAgentHarness::Evidence::PATH))
+    end
+
+    it "rejects options that only make sense for single checks" do
+      expect(run_cli("verify", "--only", "tests")).to eq(1)
+      expect(stderr.string).to include("invalid option: --only")
+    end
+
+    it "prints a commit trailer only for current, passing evidence" do
+      expect(run_cli("stamp")).to eq(1)
+      expect(stderr.string).to include("no verification evidence")
+
+      run_cli("verify")
+      expect(run_cli("stamp")).to eq(0)
+      expect(stdout.string).to match(/\AVerified-by: bin\/agent-check verify \S+ pass=rubocop,tests fingerprint=\h{12}\n\z/)
+
+      touch(root, "app/models/post.rb", "class Post; end\n")
+      expect(run_cli("stamp")).to eq(1)
+      expect(stderr.string).to include("files changed after the last bin/agent-check verify")
+    end
+
+    it "keeps evidence from verify --base usable for stamp" do
+      git(root, "branch", "-q", "develop", "main")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "on feature")
+      git(root, "checkout", "-q", "develop")
+      touch(root, "README.md", "develop moved\n")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "develop")
+      git(root, "checkout", "-q", "feature")
+      git(root, "merge", "-q", "--no-edit", "develop")
+
+      expect(run_cli("verify", "--base", "develop")).to eq(0)
+      expect(run_cli("stamp")).to eq(0), stderr.string
+    end
+  end
+
+  describe "review-context" do
+    it "prints the base branch rules, protected files and the checklist" do
+      git(root, "checkout", "-q", "-b", "feature")
+      touch(root, "config/routes.rb", "Rails.application.routes.draw { resources :posts }\n")
+
+      expect(run_cli("review-context")).to eq(0)
+      expect(stdout.string).to include("## REVIEW.md from main", "## Files that judge this change", "### Routes and controllers (config/routes.rb)")
+      expect(run_cli("review-context", "extra")).to eq(1)
+    end
+  end
+
+  describe "hook pre-shell" do
+    def payload(command) = JSON.generate("tool_name" => "Bash", "tool_input" => {"command" => command})
+
+    it "blocks a push without verification evidence and lets other commands through" do
+      expect(run_cli("hook", "pre-shell", stdin: payload("git push -u origin HEAD"))).to eq(2)
+      expect(stderr.string).to include("Not publishing yet: no verification evidence", "bin/agent-check verify")
+
+      expect(run_cli("hook", "pre-shell", stdin: payload("bundle exec rspec"))).to eq(0)
+      expect(run_cli("hook", "pre-shell", stdin: JSON.generate("tool_name" => "Bash", "tool_input" => {}))).to eq(0)
     end
   end
 

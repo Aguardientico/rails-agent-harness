@@ -1,0 +1,7 @@
+require "application_system_test_case"
+
+class <%= class_name.delete(":") %>FlowTest < ApplicationSystemTestCase
+  test <%= test_name.inspect %> do
+    flunk <%= failure_message.inspect %>
+  end
+end

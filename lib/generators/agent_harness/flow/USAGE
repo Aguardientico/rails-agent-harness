@@ -1,0 +1,11 @@
+Description:
+    Adds a user flow to config/agent_harness_features.yml (the app's features
+    from the user's point of view) and a failing system test skeleton for it:
+    test/system/NAME_test.rb (Minitest) or spec/system/NAME_spec.rb (RSpec).
+    bin/agent-check verify runs the flow's tests whenever a change touches its
+    paths. Fill in the test, then make it pass.
+
+Example:
+    bin/rails generate agent_harness:flow checkout --as customer \
+      --goal "Pays for the cart and sees the receipt" \
+      --paths "app/controllers/orders_controller.rb,app/views/orders/**/*"

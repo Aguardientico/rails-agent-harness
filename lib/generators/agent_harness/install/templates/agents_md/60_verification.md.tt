@@ -1,0 +1,10 @@
+## Verify end to end
+
+Use the `rails-verify` skill (or follow these steps) before you finish a change:
+
+1. `bin/agent-check review-context`: the review rules from `<%= base_branch %>`, the changed files that configure checks or rules, and a reliability checklist for this diff.
+2. Find the user flows the change touches in `<%= RailsAgentHarness::FeatureMap::PATH %>` (the features from the user's point of view). A user-facing change outside every flow gets a new flow: `bin/rails g agent_harness:flow NAME --as ROLE --goal "..." --paths "app/controllers/x_controller.rb,app/views/x/**/*"`.
+3. Write or update the flow's system test first, then the code. Add property tests for invariants, round trips and idempotency, and differential tests (old vs new) for data migrations and upgrades.
+4. `bin/agent-check verify`, until it passes.
+
+<%= verification_partial("rules") %>

@@ -95,6 +95,32 @@ RSpec.describe RailsAgentHarness::ClientHook do
     end
   end
 
+  {"codex" => {"tool_name" => "Bash", "tool_input" => {"command" => "git push"}},
+   "copilot" => {"toolName" => "bash", "toolArgs" => JSON.generate("command" => "git push")},
+   "cursor" => {"tool_name" => "Shell", "tool_input" => {"command" => "git push"}},
+   "gemini" => {"tool_name" => "run_shell_command", "tool_input" => {"command" => "git push"}}}.each do |client, payload|
+    it "denies publishing without evidence in #{client}'s pre-tool protocol" do
+      allow_any_instance_of(RailsAgentHarness::PullRequestGate).to receive(:check).with("git push").and_return("Not publishing yet")
+      result = invoke(client, "gate", payload)
+      expect(@status).to eq(0)
+      expect(result.to_s).to include("Not publishing yet")
+      decision = {"codex" => result.dig("hookSpecificOutput", "permissionDecision"), "copilot" => result["permissionDecision"],
+                  "cursor" => result["permission"], "gemini" => result["decision"]}.fetch(client)
+      expect(decision).to eq("deny")
+    end
+  end
+
+  it "allows unrelated tools, malformed input and non-publishing commands at the gate" do
+    [{"tool_name" => "Read"}, {"toolName" => "bash", "toolArgs" => "not json"}, {"tool_name" => "Bash", "tool_input" => {"command" => ["git", "status"]}},
+      {"tool_name" => "Bash", "tool_input" => {"command" => 12}}].each do |payload|
+      expect(invoke("codex", "gate", payload)).to eq({})
+      expect(@status).to eq(0)
+    end
+    expect(invoke("cursor", "gate", {"tool_name" => "Shell", "tool_input" => {"command" => "ls"}})).to eq("permission" => "allow")
+    @out = StringIO.new
+    expect(RailsAgentHarness::CLI.start(["client-hook", "gemini", "gate"], root: @root, stdin: StringIO.new("nope"), stdout: @out, stderr: StringIO.new)).to eq(0)
+  end
+
   it "resolves Codex patch paths against the session cwd for guards and lint" do
     cwd = File.join(@root, "db")
     payload = edit_payload("codex", "migrate/new.rb").merge("cwd" => cwd)

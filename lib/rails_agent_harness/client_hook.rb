@@ -3,11 +3,13 @@
 require "json"
 require "stringio"
 require "rails_agent_harness/guards/migration_guard"
+require "rails_agent_harness/pull_request_gate"
 
 module RailsAgentHarness
   class ClientHook
     CLIENTS = %w[codex copilot cursor gemini].freeze
-    PHASES = %w[pre post stop].freeze
+    PHASES = %w[pre gate post stop].freeze
+    SHELL_TOOLS = %w[Bash bash powershell Shell run_shell_command].freeze
 
     def initialize(root:, stdout:, stderr:)
       @root = root
@@ -17,6 +19,7 @@ module RailsAgentHarness
 
     def call(client, phase, input)
       raise ArgumentError, "unknown client hook" unless CLIENTS.include?(client) && PHASES.include?(phase)
+      return gate(client, input) if phase == "gate"
 
       payload = JSON.parse(RailsAgentHarness.utf8(input.to_s))
       raise ArgumentError, "hook input must be an object" unless payload.is_a?(Hash)
@@ -39,8 +42,37 @@ module RailsAgentHarness
 
     private
 
+    # A shell command that publishes the change, without fresh passing evidence, is denied with
+    # the client's pre-tool response. Anything the gate doesn't understand is allowed: some
+    # clients block every tool call when a pre-tool hook fails.
+    def gate(client, input)
+      command = shell_command(input)
+      message = command && PullRequestGate.new(root: @root).check(command)
+      return allow_response(client, "gate") unless message
+
+      @stdout.puts JSON.generate(response(client, "pre", message))
+      0
+    rescue => e
+      @stderr.puts "agent-check: pull request gate skipped: #{e.class}"
+      allow_response(client, "gate")
+    end
+
+    def shell_command(input)
+      payload = JSON.parse(RailsAgentHarness.utf8(input.to_s))
+      return unless payload.is_a?(Hash)
+      return unless SHELL_TOOLS.include?(payload["tool_name"] || payload["toolName"])
+
+      args = payload["tool_input"] || payload["toolArgs"]
+      args = JSON.parse(args) if args.is_a?(String)
+      command = args["command"] if args.is_a?(Hash)
+      command = command.join(" ") if command.is_a?(Array) && command.all?(String)
+      command if command.is_a?(String)
+    rescue JSON::ParserError
+      nil
+    end
+
     def allow_response(client, phase)
-      if client == "cursor" && phase == "pre"
+      if client == "cursor" && %w[pre gate].include?(phase)
         @stdout.puts JSON.generate("permission" => "allow")
       elsif client == "codex" && phase == "stop"
         @stdout.puts JSON.generate({})

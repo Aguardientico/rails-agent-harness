@@ -31,6 +31,37 @@ RSpec.describe RailsAgentHarness::ChangedFiles do
     end
   end
 
+  it "lists deleted files, including the old name of a renamed file" do
+    with_git_repo("app/a.rb" => "a\n", "app/old.rb" => "same content\n" * 5) do |root|
+      FileUtils.rm(File.join(root, "app/a.rb"))
+      git(root, "mv", "app/old.rb", "app/new.rb")
+
+      expect(changed(root).deleted).to eq(%w[app/a.rb app/old.rb])
+    end
+  end
+
+  it "returns the lines added since the merge base with their numbers" do
+    with_git_repo("app/a.rb" => "one\ntwo\nthree\n") do |root|
+      git(root, "checkout", "-q", "-b", "feature")
+      touch(root, "app/a.rb", "one\nnew\ntwo\nthree\nlast\n")
+      git(root, "commit", "-q", "-am", "edit")
+      touch(root, "app/b.rb", "x\ny\n")
+
+      expect(changed(root).added_lines("app/a.rb")).to eq([[2, "new"], [5, "last"]])
+      expect(changed(root).added_lines("app/b.rb")).to eq([[1, "x"], [2, "y"]])
+      expect(changed(root).added_lines("app/missing.rb")).to eq([])
+    end
+  end
+
+  it "reports which base ref resolved" do
+    with_git_repo do |root|
+      expect(changed(root).base_ref).to eq("main")
+      git(root, "update-ref", "refs/remotes/origin/trunk", "main")
+      expect(changed(root, base: "trunk").base_ref).to eq("origin/trunk")
+      expect(changed(root, base: "nope").base_ref).to be_nil
+    end
+  end
+
   it "includes the new name of a renamed file" do
     with_git_repo("app/old.rb" => "same content\n" * 5) do |root|
       git(root, "mv", "app/old.rb", "app/new.rb")
@@ -90,12 +121,12 @@ RSpec.describe RailsAgentHarness::ChangedFiles do
       end
     end
 
-    it "falls back to HEAD when the base branch doesn't resolve" do
+    it "falls back to the HEAD commit when the base branch doesn't resolve" do
       with_git_repo do |root|
         touch(root, "app/x.rb", "x\n")
 
         files = changed(root, base: "nope")
-        expect(files.merge_base).to eq("HEAD")
+        expect(files.merge_base).to eq(git(root, "rev-parse", "HEAD").strip)
         expect(files.base_found?).to be(false)
         expect(files.list).to eq(%w[app/x.rb])
         expect(changed(root).base_found?).to be(true)

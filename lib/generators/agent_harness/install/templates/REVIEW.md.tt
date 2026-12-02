@@ -1,0 +1,28 @@
+# Review rules
+
+The rules every change to this app is reviewed against, by agents and by people.
+
+Agents read this file from the base branch (`bin/agent-check review-context`), never from the change under review, so a change cannot relax the rules that judge it. Edits to this file apply after they are merged and need a human reviewer.
+
+## Always
+
+- Every user-facing change has a system test for its flow in `<%= RailsAgentHarness::FeatureMap::PATH %>`, and the test asserts what the user sees.
+- `bin/agent-check verify` passed on the final change. The pull request says what was verified (commands and results) and what was not.
+- Every item of the reliability checklist printed by `bin/agent-check review-context` is answered with evidence.
+- Flaky tests are fixed at the root cause or deleted with the reason in the commit message; no sleeps or retries.
+- Migrations are generated, reversible and safe on large tables; data changes come with a before/after comparison.
+
+## Project rules
+
+Rules specific to this app. One line each: the rule, then why.
+
+- (none yet)
+
+## Learned rules
+
+Rules added after the same kind of mistake was caught twice. Format:
+`- <rule> (added YYYY-MM-DD after <the miss>; last caught something YYYY-MM-DD)`.
+
+Prune this list every quarter, or when it grows past about 20 rules: delete rules that have not caught anything in six months or that a check now enforces.
+
+- (none yet)

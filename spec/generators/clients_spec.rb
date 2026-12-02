@@ -22,8 +22,12 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "client installation"
 
   it "installs identical skills, client-specific hooks and instructions, idempotently" do
     install
-    skills = manifest.fetch("skills").map { |path| File.read(File.join(@root, path)) }
-    expect(skills.uniq.size).to eq(1)
+    expect(manifest.fetch("skills")).to eq(%w[rails-review rails-verify])
+    manifest.fetch("skills").each do |name|
+      skills = manifest.fetch("skill_dirs").map { |dir| File.read(File.join(@root, dir, name, "SKILL.md")) }
+      expect(skills.uniq.size).to eq(1)
+      expect(skills.first).to start_with("---\nname: #{name}\n")
+    end
     before = Dir.glob(File.join(@root, "**/*"), File::FNM_DOTMATCH).select { |path| File.file?(path) }.to_h { |path| [path, File.binread(path)] }
     install
     expect(before.keys.to_h { |path| [path, File.binread(path)] }).to eq(before)
@@ -62,6 +66,33 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "client installation"
     end
   end
 
+  it "gates publishing commands through each client's shell tool, after the file guards" do
+    shells = {"codex" => ["PreToolUse", %w[Bash], %w[apply_patch Edit Write Read]],
+              "gemini" => ["BeforeTool", %w[run_shell_command], %w[write_file replace read_file]],
+              "cursor" => ["preToolUse", %w[Shell], %w[Write Delete Read]]}
+    shells.each do |client, (event, matched, unmatched)|
+      groups = manifest.fetch("clients").fetch(client).fetch("config").fetch("hooks").fetch(event)
+      gate = groups.last
+      expect(RailsAgentHarness::Installation.commands(gate).join).to end_with("client-hook #{client} gate")
+      matched.each { |tool| expect(Regexp.new(gate.fetch("matcher"))).to match(tool) }
+      unmatched.each { |tool| expect(Regexp.new(gate.fetch("matcher"))).not_to match(tool) }
+    end
+    copilot = manifest.dig("clients", "copilot", "config", "hooks", "preToolUse").map { |hook| hook.fetch("bash") }
+    expect(copilot).to eq(["./bin/agent-check client-hook copilot pre", "./bin/agent-check client-hook copilot gate || true"])
+  end
+
+  it "seeds REVIEW.md and the feature map once and never checks or overwrites them" do
+    install
+    expect(File.read(File.join(@root, "REVIEW.md"))).to include("# Review rules", "bin/agent-check review-context")
+    expect(RailsAgentHarness::FeatureMap.load(@root).flows).to eq([])
+    File.write(File.join(@root, "REVIEW.md"), "# Our rules\n")
+    File.write(File.join(@root, "config/agent_harness_features.yml"), "flows: []\n# ours\n")
+    install(%w[--force])
+    expect(File.read(File.join(@root, "REVIEW.md"))).to eq("# Our rules\n")
+    expect(File.read(File.join(@root, "config/agent_harness_features.yml"))).to eq("flows: []\n# ours\n")
+    expect(RailsAgentHarness::Installation.verify(@root)).to be_empty
+  end
+
   it "preserves formatting and timestamps of already merged client settings" do
     install
     paths = manifest.fetch("clients").values.map { |client| File.join(@root, client.fetch("path")) }
@@ -85,7 +116,8 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "client installation"
     File.write(path, JSON.generate("hooks" => {"PreToolUse" => [{"matcher" => "Edit|Write", "hooks" => [{"type" => "command", "command" => legacy}]}]}))
     install
     hooks = JSON.parse(File.read(path)).dig("hooks", "PreToolUse")
-    expect(hooks.size).to eq(1)
+    expect(hooks.size).to eq(2)
+    expect(hooks.last.fetch("hooks").first.fetch("command")).to include("bin/agent-check hook pre-shell")
     command = hooks.first.fetch("hooks").first.fetch("command")
     File.write(File.join(@root, "bin/agent-check"), "#!/bin/sh\nexit 2\n")
     output, status = Open3.capture2e({"CLAUDE_PROJECT_DIR" => nil}, "sh", "-c", command, chdir: @root)
@@ -155,7 +187,7 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "client installation"
     install
     settings = JSON.parse(File.read(path))
     expect(settings["theme"]).to eq("custom")
-    expect(settings["hooks"]["BeforeTool"].size).to eq(2)
+    expect(settings["hooks"]["BeforeTool"].size).to eq(3)
   end
 
   it "fails without touching invalid configurations" do

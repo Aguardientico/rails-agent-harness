@@ -22,7 +22,7 @@ RSpec.describe "README.md" do
     titles = readme.scan(/^## (.+)$/).flatten
 
     expect(titles).to eq(["Why", "Before / after", "Install", "How it works with each agent", "`bin/agent-check`",
-      "Configuration", "Migration guard", "Compatibility", "Development", "Open core", "License"])
+      "Verify end to end", "Configuration", "Migration guard", "Compatibility", "Development", "Open core", "License"])
   end
 
   it "documents every configuration key with its default" do

@@ -45,7 +45,8 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "bin/agent-check and 
       expect(File.executable?(binstub)).to be(true)
       expect(File.read(binstub)).to start_with("#!/usr/bin/env ruby\n# frozen_string_literal: true\n")
       expect(File.read(binstub)).to include('require "bundler/setup"', 'require "rails_agent_harness/cli"',
-        'exit RailsAgentHarness::CLI.start(ARGV, root: File.expand_path("..", __dir__))')
+        'exit RailsAgentHarness::CLI.start(ARGV, root: File.expand_path("..", __dir__), started: started)')
+      expect(File.read(binstub).lines[4]).to eq("started = Process.clock_gettime(Process::CLOCK_MONOTONIC)\n"), "the clock starts before Bundler loads"
     end
   end
 
@@ -59,6 +60,9 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "bin/agent-check and 
           "PreToolUse" => [{
             "matcher" => "Edit|Write",
             "hooks" => [{"type" => "command", "command" => "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-tool-use ; fi", "timeout" => 10}]
+          }, {
+            "matcher" => "Bash",
+            "hooks" => [{"type" => "command", "command" => "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-shell ; fi", "timeout" => 30}]
           }],
           "PostToolUse" => [{
             "matcher" => "Edit|Write",
@@ -106,8 +110,10 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "bin/agent-check and 
       run_generator
       run_generator
 
-      expect(hook_commands("PreToolUse")).to eq(["block-rm.sh", "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-tool-use ; fi"])
-      expect(settings["hooks"]["PreToolUse"].last).to include("matcher" => "Edit|Write")
+      expect(hook_commands("PreToolUse")).to eq(["block-rm.sh", "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-tool-use ; fi",
+        "if [ -n \"${CLAUDE_PROJECT_DIR:-}\" ]; then \"${CLAUDE_PROJECT_DIR}\"/bin/agent-check hook pre-shell ; fi"])
+      expect(settings["hooks"]["PreToolUse"][1]).to include("matcher" => "Edit|Write")
+      expect(settings["hooks"]["PreToolUse"].last).to include("matcher" => "Bash")
     end
 
     it "doesn't add an entry when an existing hook already runs the same bin/agent-check hook" do
@@ -147,7 +153,7 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "bin/agent-check and 
       output = run_generator(["--skip-claude-hooks"])
 
       expect(File).not_to exist(settings_path)
-      expect(output).to include("Commit AGENTS.md, config/agent_harness.yml, bin/agent-check, .gitignore, .claude/skills/rails-review/SKILL.md,")
+      expect(output).to include("Commit AGENTS.md, config/agent_harness.yml, bin/agent-check, .gitignore, REVIEW.md, config/agent_harness_features.yml, .claude/skills/rails-review/SKILL.md,")
       expect(File).to exist(File.join(root, "bin/agent-check"))
     end
   end

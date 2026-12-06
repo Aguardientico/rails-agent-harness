@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-require "open3"
 require "rails_agent_harness"
+require "rails_agent_harness/processes"
 
 module RailsAgentHarness
   # Runs a command (an argv array, never a shell string) in the project root and captures
@@ -24,11 +24,11 @@ module RailsAgentHarness
     def call(*argv, separate_stderr: false)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       if separate_stderr
-        stdout, stderr, status = Open3.capture3(*command(argv), chdir: @root)
+        stdout, stderr, status = Processes.capture(*command(argv), chdir: @root)
         stdout = RailsAgentHarness.utf8(stdout)
         output = stdout + RailsAgentHarness.utf8(stderr)
       else
-        output, status = Open3.capture2e(*command(argv), chdir: @root)
+        output, status = Processes.capture_merged(*command(argv), chdir: @root)
         output = RailsAgentHarness.utf8(output)
         stdout = output
       end

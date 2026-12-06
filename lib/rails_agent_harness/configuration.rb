@@ -16,11 +16,15 @@ module RailsAgentHarness
       "checks" => {
         "rubocop" => {"enabled" => true, "command" => nil},
         "brakeman" => {"enabled" => true, "command" => nil},
-        "tests" => {"enabled" => true, "command" => nil}
+        "tests" => {"enabled" => true, "command" => nil},
+        "test_hygiene" => {"enabled" => true},
+        "boot" => {"enabled" => true, "command" => nil},
+        "flows" => {"enabled" => true, "command" => nil}
       },
       "guards" => {
         "migrations" => {"enabled" => true},
-        "schema" => {"enabled" => true}
+        "schema" => {"enabled" => true},
+        "pull_request" => {"enabled" => true}
       }
     }
 
@@ -51,7 +55,7 @@ module RailsAgentHarness
       end
 
       validate_sections(data, path)
-      drop_unknown_keys(data)
+      reject_unknown_keys(data, path)
       validate_values(data, path)
       data
     rescue Psych::Exception => e
@@ -61,7 +65,7 @@ module RailsAgentHarness
 
     # Empty known sections and entries (`checks:` with everything commented
     # out) are treated as absent; any other non-mapping value for them is an
-    # error. Unknown entries are left alone so they still get a warning.
+    # error. Unknown entries are left alone here; .reject_unknown_keys reports them.
     def self.validate_sections(data, path)
       SECTIONS.each do |section|
         data.delete(section) if data.key?(section) && data[section].nil?
@@ -80,28 +84,28 @@ module RailsAgentHarness
     end
     private_class_method :validate_sections
 
-    # Warns once per unknown key, then removes it so callers (and #to_h) only
-    # ever see the documented schema.
-    def self.drop_unknown_keys(data)
-      keys = drop_unknown(data, DEFAULTS)
+    # A key the schema doesn't know (a typo such as `enabeld`, or a setting of another
+    # version) is an error: ignoring it would silently run with a setting nobody asked for.
+    def self.reject_unknown_keys(data, path)
+      keys = unknown_keys(data, DEFAULTS)
       SECTIONS.each do |section|
         next unless data.key?(section)
 
-        keys += drop_unknown(data[section], DEFAULTS[section], prefix: "#{section}.")
+        keys += unknown_keys(data[section], DEFAULTS[section], prefix: "#{section}.")
         data[section].each do |name, entry|
-          keys += drop_unknown(entry, DEFAULTS[section][name], prefix: "#{section}.#{name}.")
+          keys += unknown_keys(entry, DEFAULTS[section][name], prefix: "#{section}.#{name}.") if DEFAULTS[section].key?(name)
         end
       end
-      keys.each { |key| warn %(agent_harness: unknown config key "#{key}" in #{PATH}) }
-    end
-    private_class_method :drop_unknown_keys
+      return if keys.empty?
 
-    def self.drop_unknown(hash, known, prefix: "")
-      unknown = hash.keys.reject { |key| known.key?(key) }
-      unknown.each { |key| hash.delete(key) }
-      unknown.map { |key| "#{prefix}#{key}" }
+      raise ConfigurationError, "#{path}: unknown config #{(keys.size == 1) ? "key" : "keys"} #{keys.map { |key| %("#{key}") }.join(", ")}"
     end
-    private_class_method :drop_unknown
+    private_class_method :reject_unknown_keys
+
+    def self.unknown_keys(hash, known, prefix: "")
+      hash.keys.reject { |key| known.key?(key) }.map { |key| "#{prefix}#{key}" }
+    end
+    private_class_method :unknown_keys
 
     # Expected type of every known scalar setting, as [description, test].
     VALUE_TYPES = {

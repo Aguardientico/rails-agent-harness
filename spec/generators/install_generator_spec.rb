@@ -70,7 +70,7 @@ RSpec.describe AgentHarness::Generators::InstallGenerator do
       output = run_generator
 
       expect(output).to include("Test framework: rspec", "Database:       unknown", "Schema format:  ruby")
-      expect(output).to include("Next steps:", "Commit AGENTS.md, config/agent_harness.yml, bin/agent-check, .gitignore, .claude/settings.json, .claude/skills/rails-review/SKILL.md,")
+      expect(output).to include("Next steps:", "Commit AGENTS.md, config/agent_harness.yml, bin/agent-check, .gitignore, REVIEW.md, config/agent_harness_features.yml, .claude/settings.json, .claude/skills/rails-review/SKILL.md,")
     end
   end
 
@@ -181,6 +181,30 @@ RSpec.describe AgentHarness::Generators::InstallGenerator do
 
       expect(read("config/agent_harness.yml")).to eq("base_branch: develop\n")
       expect(output).to include("exists  config/agent_harness.yml (skipped; use --force to overwrite)")
+    end
+
+    it "fails the install, naming the problem, when the existing file can't be loaded" do
+      write("config/agent_harness.yml", "base_branch: develop\ncolour: blue\n")
+
+      output = run_generator
+
+      expect(read("config/agent_harness.yml")).to eq("base_branch: develop\ncolour: blue\n")
+      expect(output).not_to include("Next steps:")
+      expect(exit_status).to eq(1)
+      expect(errors).to include('config/agent_harness.yml: unknown config key "colour"; fix it and run the generator again')
+      expect(File).not_to exist(File.join(root, "AGENTS.md"))
+      expect(File).not_to exist(File.join(root, "bin/agent-check"))
+    end
+
+    it "fails the install before writing anything when Gemfile.lock can't be read" do
+      write("Gemfile.lock", "GEM\n  specs:\n    <<<<<<< HEAD\n")
+
+      run_generator
+
+      expect(exit_status).to eq(1)
+      expect(errors).to include("Gemfile.lock can't be read (Your Gemfile.lock contains merge conflicts.); fix it and run the generator again")
+      expect(File).not_to exist(File.join(root, "config/agent_harness.yml"))
+      expect(File).not_to exist(File.join(root, "AGENTS.md"))
     end
 
     it "is overwritten with --force" do

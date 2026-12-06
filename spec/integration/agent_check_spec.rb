@@ -36,7 +36,9 @@ RSpec.describe "bin/agent-check" do
       output, status = run_in(app_root, "bin/rails g agent_harness:install")
       raise "install failed:\n#{output}" unless status.success?
 
-      run_in(app_root, "git add -A && git -c user.email=test@example.com -c user.name=Test commit -q -m install")
+      output, status = run_in(app_root, "git add -A && git -c user.email=test@example.com -c user.name=Test commit -q -m install")
+      raise "commit failed:\n#{output}" unless status.success?
+
       yield app_root
     end
   end

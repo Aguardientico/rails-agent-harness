@@ -2,6 +2,7 @@
 
 require "json"
 require "rails_agent_harness/checks"
+require "rails_agent_harness/changed_files"
 
 RSpec.describe RailsAgentHarness::Checks::Brakeman do
   around do |example|
@@ -13,35 +14,46 @@ RSpec.describe RailsAgentHarness::Checks::Brakeman do
 
   attr_reader :root
 
-  let(:runner) { AgentCheckHelper::FakeRunner.new(output: JSON.generate("warnings" => [])) }
+  let(:runner) { AgentCheckHelper::FakeRunner.new(output: report) }
   let(:config) { load_config(root) }
 
   def check(files = %w[app/models/post.rb], runner: self.runner, profile: build_profile, config: self.config)
     described_class.new(root: root, config: config, profile: profile, files: files, runner: runner).call
   end
 
+  def report(warnings: [], errors: []) = JSON.generate("scan_info" => {}, "warnings" => warnings, "errors" => errors)
+
   def warning(confidence, file: "app/controllers/posts_controller.rb", line: 12)
     {"warning_type" => "SQL Injection", "message" => "Possible SQL injection", "file" => file, "line" => line, "confidence" => confidence}
   end
 
-  it "runs Brakeman quietly with JSON output and passes without warnings" do
+  it "runs Brakeman quietly with JSON output and its own exit statuses, and passes without warnings" do
     expect(check.status).to eq(:pass)
-    expect(runner.calls).to eq([%w[bundle exec brakeman --quiet --no-pager --format json --no-exit-on-warn --no-exit-on-error]])
+    expect(runner.calls).to eq([%w[bundle exec brakeman --quiet --no-pager --format json]])
   end
 
-  it "fails on High and Medium confidence warnings, ignoring Weak ones" do
-    output = JSON.generate("warnings" => [warning("Weak", line: 3), warning("Medium", line: 20), warning("High")])
-    result = check(runner: AgentCheckHelper::FakeRunner.new(output: output))
+  it "fails on every warning, whatever its confidence" do
+    output = report(warnings: [warning("Weak", line: 3), warning("Medium", line: 20), warning("High")])
+    result = check(runner: AgentCheckHelper::FakeRunner.new(output: output, exit_status: 3))
 
-    expect(result).to have_attributes(status: :fail, summary: "2 warnings")
+    expect(result).to have_attributes(status: :fail, summary: "3 warnings")
     expect(result.details).to eq([
       "app/controllers/posts_controller.rb:12 [High] SQL Injection: Possible SQL injection",
-      "app/controllers/posts_controller.rb:20 [Medium] SQL Injection: Possible SQL injection"
+      "app/controllers/posts_controller.rb:20 [Medium] SQL Injection: Possible SQL injection",
+      "app/controllers/posts_controller.rb:3 [Weak] SQL Injection: Possible SQL injection"
     ])
   end
 
+  it "fails with only Weak warnings, or warnings with a confidence it doesn't know" do
+    [warning("Weak"), warning("Low"), warning(nil)].each do |finding|
+      result = check(runner: AgentCheckHelper::FakeRunner.new(output: report(warnings: [finding]), exit_status: 3))
+
+      expect(result).to have_attributes(status: :fail, summary: "1 warning")
+    end
+  end
+
   it "parses only stdout, so braces in stderr warnings don't break it" do
-    runner = AgentCheckHelper::FakeRunner.new(output: JSON.generate("warnings" => []), stderr: "warning: {a: 1} is deprecated }\n")
+    runner = AgentCheckHelper::FakeRunner.new(output: report, stderr: "warning: {a: 1} is deprecated }\n")
 
     expect(check(runner: runner).status).to eq(:pass)
     expect(runner.options).to eq([{separate_stderr: true}])
@@ -54,60 +66,57 @@ RSpec.describe RailsAgentHarness::Checks::Brakeman do
   end
 
   it "lists files Brakeman couldn't parse next to the warnings" do
-    output = JSON.generate("warnings" => [warning("High")], "errors" => [parse_error("app/models/x.rb")])
-    result = check(runner: AgentCheckHelper::FakeRunner.new(output: output))
+    output = report(warnings: [warning("High")], errors: [parse_error("app/models/x.rb")])
+    result = check(runner: AgentCheckHelper::FakeRunner.new(output: output, exit_status: 3))
 
-    expect(result).to have_attributes(status: :fail, summary: "1 warning")
+    expect(result).to have_attributes(status: :fail, summary: "1 warning, 1 scan error")
     expect(result.details).to eq([
       "app/controllers/posts_controller.rb:12 [High] SQL Injection: Possible SQL injection",
       "brakeman error: app/models/x.rb:3 :: parse error on value \"end\" (kEND) While processing app/models/x.rb"
     ])
   end
 
-  it "fails when a changed file couldn't be scanned" do
-    output = JSON.generate("warnings" => [], "errors" => [parse_error("app/models/post.rb")])
-    result = check(%w[app/models/post.rb], runner: AgentCheckHelper::FakeRunner.new(output: output))
+  it "fails on a scan error in any file, changed or not" do
+    %w[app/models/post.rb app/models/legacy.rb].each do |file|
+      output = report(errors: [parse_error(file)])
+      result = check(%w[app/models/post.rb], runner: AgentCheckHelper::FakeRunner.new(output: output, exit_status: 7))
 
-    expect(result).to have_attributes(status: :fail, summary: "1 changed file not scanned")
-    expect(result.details.first).to start_with("brakeman error: app/models/post.rb:3 :: parse error")
+      expect(result).to have_attributes(status: :fail, summary: "1 scan error")
+      expect(result.details).to eq(["brakeman error: #{file}:3 :: parse error on value \"end\" (kEND) While processing #{file}"])
+    end
   end
 
-  it "passes when only an unchanged file couldn't be scanned" do
-    output = JSON.generate("warnings" => [], "errors" => [parse_error("app/models/legacy.rb")])
+  it "fails on a scan error that names no file or isn't an object" do
+    output = report(errors: [{"error" => "undefined method `foo' for nil"}, "check crashed"])
+    result = check(runner: AgentCheckHelper::FakeRunner.new(output: output, exit_status: 7))
 
-    expect(check(%w[app/models/post.rb], runner: AgentCheckHelper::FakeRunner.new(output: output)).status).to eq(:pass)
+    expect(result).to have_attributes(status: :fail, summary: "2 scan errors")
+    expect(result.details).to eq(["brakeman error: undefined method `foo' for nil", "brakeman error: check crashed"])
   end
 
-  it "fails when Brakeman exits non-zero even with valid JSON" do
-    result = check(runner: AgentCheckHelper::FakeRunner.new(output: JSON.generate("warnings" => []), exit_status: 1))
+  it "fails when Brakeman exits non-zero with a clean report" do
+    result = check(runner: AgentCheckHelper::FakeRunner.new(output: report, exit_status: 1))
 
     expect(result).to have_attributes(status: :fail, summary: "brakeman exited with status 1")
   end
 
-  it "matches parse errors to changed files by whole path" do
-    output = JSON.generate("warnings" => [], "errors" => [parse_error("app/lib/a.rb")])
+  it "also reports an exit status that isn't Brakeman's for the findings it printed" do
+    result = check(runner: AgentCheckHelper::FakeRunner.new(output: report(warnings: [warning("High")]), exit_status: 1))
 
-    expect(check(%w[lib/a.rb], runner: AgentCheckHelper::FakeRunner.new(output: output)).status).to eq(:pass)
-    expect(check(%w[app/lib/a.rb], runner: AgentCheckHelper::FakeRunner.new(output: output)).status).to eq(:fail)
+    expect(result).to have_attributes(status: :fail, summary: "1 warning, exit status 1")
+    expect(result.details).to eq(["app/controllers/posts_controller.rb:12 [High] SQL Injection: Possible SQL injection"])
 
-    absolute = JSON.generate("warnings" => [], "errors" => [{"error" => "#{root}/app/models/post.rb:3 :: parse error"}])
-    expect(check(%w[app/models/post.rb], runner: AgentCheckHelper::FakeRunner.new(output: absolute)).status).to eq(:fail)
+    runner = AgentCheckHelper::FakeRunner.new(output: report(warnings: [warning("High")]), stderr: "brakeman: killed\n", exit_status: 137)
+    expect(check(runner: runner).details.first).to eq("brakeman: killed")
   end
 
-  it "matches parse errors reported under the root's real path when the root is a symlink" do
-    Dir.mktmpdir do |dir|
-      link = File.join(dir, "link")
-      File.symlink(root, link)
-      output = JSON.generate("warnings" => [], "errors" => [{"error" => "#{File.realpath(root)}/app/models/post.rb:3 :: parse error"}])
-      result = described_class.new(root: link, config: config, profile: build_profile, files: %w[app/models/post.rb],
-        runner: AgentCheckHelper::FakeRunner.new(output: output)).call
+  it "fails when the JSON isn't a Brakeman report" do
+    ["{}", "[]", JSON.generate("warnings" => []), JSON.generate("warnings" => [], "errors" => []), JSON.generate("warnings" => nil, "errors" => []), JSON.generate("warnings" => ["x"], "errors" => []),
+      JSON.generate("warnings" => [], "errors" => "boom")].each do |output|
+      result = check(runner: AgentCheckHelper::FakeRunner.new(output: output))
 
-      expect(result.status).to eq(:fail)
+      expect(result).to have_attributes(status: :fail, summary: "could not read Brakeman's JSON output (exit status 0)")
     end
-  end
-
-  it "passes with only Weak warnings" do
-    expect(check(runner: AgentCheckHelper::FakeRunner.new(output: JSON.generate("warnings" => [warning("Weak")]))).status).to eq(:pass)
   end
 
   it "fails when the output isn't JSON" do
@@ -138,11 +147,24 @@ RSpec.describe RailsAgentHarness::Checks::Brakeman do
       expect(check(profile: build_profile(brakeman: false)).summary).to eq("Brakeman not detected")
     end
 
-    it "skips when nothing under app/, config/ or lib/ (or Gemfile.lock) changed" do
-      expect(check(%w[spec/models/post_spec.rb README.md]).summary).to eq("no changed files under app/, config/ or lib/")
-      expect(check(%w[Gemfile.lock]).status).to eq(:pass)
-      expect(check(%w[config/routes.rb]).status).to eq(:pass)
-      expect(check(%w[lib/tasks/x.rake]).status).to eq(:pass)
+    it "skips when nothing Brakeman reads changed" do
+      expect(check(%w[spec/models/post_spec.rb README.md]).summary).to eq("no app, config, lib, Gemfile or .ruby-version changes")
+      expect(runner.calls).to be_empty
+    end
+
+    it "runs for app, config, lib, Gemfile, Gemfile.lock and .ruby-version changes" do
+      %w[app/models/post.rb config/routes.rb lib/tasks/x.rake Gemfile Gemfile.lock .ruby-version].each do |file|
+        expect(check([file]).status).to eq(:pass)
+      end
+      expect(runner.calls.size).to eq(6)
+    end
+
+    it "runs when a file Brakeman reads was deleted" do
+      changes = instance_double(RailsAgentHarness::ChangedFiles, all_paths: [], deleted: %w[config/initializers/content_security_policy.rb])
+      result = described_class.new(root: root, config: config, profile: build_profile, files: %w[README.md], runner: runner, changes: changes).call
+
+      expect(result.status).to eq(:pass)
+      expect(runner.calls.size).to eq(1)
     end
   end
 end

@@ -14,8 +14,12 @@ class SmokePackagedGem
   RAILS_NEW_OPTIONS = %w[--skip-docker --skip-kamal --skip-thruster --skip-ci --skip-javascript].freeze
   GENERATED = %w[
     AGENTS.md config/agent_harness.yml bin/agent-check
-    .claude/settings.json .claude/skills/rails-review/SKILL.md
+    .claude/settings.json .claude/skills/rails-review/SKILL.md .claude/skills/rails-verify/SKILL.md
+    .agents/skills/rails-verify/SKILL.md REVIEW.md config/agent_harness_features.yml
   ].freeze
+
+  # The checks every verify of a flow change in the smoke app must run.
+  RAN = %w[rubocop brakeman tests boot flows].freeze
 
   class Failure < StandardError; end
 
@@ -56,6 +60,8 @@ class SmokePackagedGem
     run "bin/agent-check verify-install", %w[bin/agent-check verify-install], chdir: app, expect: 0
     run "bin/agent-check --version", %w[bin/agent-check --version], chdir: app, expect: 0
     run "bin/agent-check (no changes)", %w[bin/agent-check], chdir: app, expect: 0
+    verify_publishing(app)
+    verify_flows(app)
     FileUtils.mkdir_p(File.join(app, "db/migrate"))
     File.write(File.join(app, "db/migrate/20991231000000_add_body_to_posts.rb"), <<~RUBY)
       class AddBodyToPosts < ActiveRecord::Migration[8.1]
@@ -100,6 +106,83 @@ class SmokePackagedGem
     end
   end
 
+  def verify_publishing(app)
+    push = JSON.generate("tool_name" => "Bash", "tool_input" => {"command" => "git push -u origin HEAD"})
+    env = {"CLAUDE_PROJECT_DIR" => app}
+    run "bin/agent-check hook pre-shell (no evidence)", %w[bin/agent-check hook pre-shell], chdir: app, stdin: push, env: env, expect: 2
+    run "bin/agent-check verify (on main)", %w[bin/agent-check verify], chdir: app, expect: 0
+    run "bin/agent-check hook pre-shell (verified on main)", %w[bin/agent-check hook pre-shell], chdir: app, stdin: push, env: env, expect: 2
+    run "switch to a feature branch", [*GIT, "switch", "-q", "-c", "smoke"], chdir: app
+    run "bin/agent-check verify", %w[bin/agent-check verify], chdir: app, expect: 0
+    run "bin/agent-check hook pre-shell (verified)", %w[bin/agent-check hook pre-shell], chdir: app, stdin: push, env: env, expect: 0
+    run "bin/agent-check stamp", %w[bin/agent-check stamp], chdir: app, expect: 0
+    run "bin/agent-check review-context", %w[bin/agent-check review-context], chdir: app, expect: 0
+    run "bin/rails g agent_harness:flow", %w[bin/rails g agent_harness:flow home --as visitor --goal Sees\ the\ home\ page --paths config/routes.rb], chdir: app
+    output = run "codex gate (dirty tree)", %w[bin/agent-check client-hook codex gate], chdir: app, stdin: push
+    fail!("the codex gate did not deny a push from a dirty tree") unless JSON.parse(output).dig("hookSpecificOutput", "permissionDecision") == "deny"
+  end
+
+  # The generated flow tests must load and fail on their own message in a fresh app, with
+  # Minitest (the rails new default) and with RSpec, and pass through verify once written.
+  # Passing means an example ran: the same file with its example removed exits 0 and must fail
+  # the flows check.
+  def verify_flows(app)
+    verify_flow(app, "home", "test/system/home_test.rb", %w[bin/rails test], /^\s*flunk .*$/, "assert_equal 200, page.status_code")
+
+    run "switch back to main", [*GIT, "switch", "-q", "-f", "main"], chdir: app
+    run "remove the Minitest flow", [*GIT, "clean", "-q", "-fd"], chdir: app
+    run "bundle add rspec-rails", %w[bundle add rspec-rails --group development,test], chdir: app
+    run "bin/rails g rspec:install", %w[bin/rails g rspec:install], chdir: app
+    run "commit RSpec", [*GIT, "add", "-A"], chdir: app
+    run "commit RSpec", [*GIT, "commit", "-q", "-m", "Add RSpec"], chdir: app
+    run "switch to an RSpec branch", [*GIT, "switch", "-q", "-c", "smoke-rspec"], chdir: app
+    run "bin/rails g agent_harness:flow (RSpec)", %w[bin/rails g agent_harness:flow health --as visitor --goal Sees\ the\ app\ is\ up --paths config/routes.rb], chdir: app
+    verify_flow(app, "health", "spec/system/health_spec.rb", %w[bundle exec rspec], /^\s*raise .*$/, "expect(page.status_code).to eq(200)")
+    run "switch back to the Minitest branch", [*GIT, "switch", "-q", "-f", "smoke"], chdir: app
+    run "remove the RSpec flow", [*GIT, "clean", "-q", "-fd"], chdir: app
+  end
+
+  def verify_flow(app, id, test, command, placeholder, assertion)
+    fail!("the flow generator did not write #{test}") unless File.file?(File.join(app, test))
+    output = run "#{test} (skeleton)", [*command, test], chdir: app, expect: 1
+    fail!("#{test} did not fail on its own message:\n#{output.lines.last(30).join}") unless output.include?("Write the #{id} flow")
+
+    verify(app, "#{id} flow skeleton", failing: %w[tests flows])
+    path = File.join(app, test)
+    File.write(path, File.read(path).sub(placeholder) { |line| "#{line[/^\s*/]}visit \"/up\"\n#{line[/^\s*/]}#{assertion}" })
+    written = File.read(path)
+    ran = verify(app, "#{id} flow written", failing: []).fetch("flows")[/(\d+) examples? ran/, 1].to_i
+    fail!("verify passed the #{id} flow without showing that an example ran") unless ran.positive?
+
+    File.write(path, written.sub(/(?:^\n)?^  (?:test|it) .*?^  end\n/m, ""))
+    run "#{test} (no examples)", [*command, test], chdir: app, expect: 0
+    summary = verify(app, "#{id} flow without examples", failing: %w[flows]).fetch("flows")
+    fail!("the flows check did not say that no example ran: #{summary}") unless summary == "1 problem"
+    File.write(path, written)
+    verify(app, "#{id} flow written again", failing: [])
+  end
+
+  # A fresh verify must fail exactly the `failing` checks, exit 1 when there are any and 0
+  # otherwise, and run every one of RAN (returns check name => summary): none may be skipped, Brakeman included. Brakeman also
+  # judges the Ruby the app runs on, so on a Ruby with a known vulnerability the smoke fails
+  # until Ruby is upgraded.
+  def verify(app, label, failing:)
+    evidence = File.join(app, "tmp/agent_harness/verification.json")
+    FileUtils.rm_f(evidence)
+    output = run "bin/agent-check verify (#{label})", %w[bin/agent-check verify --verbose], chdir: app, expect: failing.empty? ? 0 : 1
+    fail!("bin/agent-check verify (#{label}) wrote no evidence:\n#{output}") unless File.file?(evidence)
+
+    statuses = JSON.parse(File.read(evidence)).fetch("checks").to_h { |check| [check.fetch("name"), check.fetch("status")] }
+    skipped = RAN.reject { |name| %w[pass fail].include?(statuses[name]) }
+    fail!("bin/agent-check verify (#{label}) did not run #{skipped.join(", ")}: #{statuses}\n#{output}") unless skipped.empty?
+
+    failed = statuses.select { |_, status| status == "fail" }.keys
+    fail!("bin/agent-check verify (#{label}): expected #{failing} to fail, got #{failed}\n#{output}") unless failed == failing
+    fail!("bin/agent-check verify (#{label}) did not report that no example ran:\n#{output}") if failing == %w[flows] && !output.include?("no example ran")
+
+    JSON.parse(File.read(evidence)).fetch("checks").to_h { |check| [check.fetch("name"), check.fetch("summary")] }
+  end
+
   def rails_new(app)
     return rails_new_from_main(app) if rails_series == "main"
 
@@ -135,7 +218,7 @@ class SmokePackagedGem
     output, status = Open3.capture2e(env, *argv, chdir: chdir, stdin_data: stdin.to_s)
     return output if status.exitstatus == expect
 
-    fail!("#{label}: exit status #{status.exitstatus}, expected #{expect}\n#{output.lines.last(30).join}")
+    fail!("#{label}: exit status #{status.exitstatus}, expected #{expect}\n#{output.lines.last(60).join}")
   end
 
   def fail!(message) = raise(Failure, message)

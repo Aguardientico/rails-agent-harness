@@ -2,6 +2,72 @@
 
 module RailsAgentHarness
   module Checks
+    module TestExecution
+      RSPEC_FAILURE = %r{\Arspec \./\S+:\d+}
+      ANSI = /\e\[[\d;]*m/
+      RSPEC_COUNTS = /^(\d+) examples?, \d+ failures?(?:, (\d+) pending)?(?:, \d+ errors? occurred outside of examples)?$/
+      RSPEC_JSON_COUNTS = /"summary":\{"duration":[\d.e+-]+,"example_count":(\d+),"failure_count":\d+,"pending_count":(\d+),"errors_outside_of_examples_count":\d+\}/
+      MINITEST_COUNTS = /^(\d+) (?:runs|tests), \d+ assertions, \d+ failures, \d+ errors, (\d+) skips$/
+      MINITEST_HEADER = /\A(Failure|Error):\z/
+      MINITEST_RERUN = %r{\Abin/rails test \S+:\d+\z}
+
+      private
+
+      def run_tests(tests, summary)
+        result = run(command + tests)
+        return pass(summary) if result.success?
+
+        details = test_failures(result.output)
+        return failure("exit status #{result.exit_status}", tail(result.output)) if details.empty?
+
+        failure(pluralize(details.size, "failure"), details)
+      end
+
+      def test_failures(output)
+        (framework == :rspec) ? rspec_failures(output) : minitest_failures(output)
+      end
+
+      # [examples that ran, examples skipped or pending] from the RSpec or Minitest summary in
+      # `output`, the command's stdout (a whole line, colours aside; or the summary of RSpec's JSON formatter), or
+      # nil when it has none. A run split over several processes prints several summaries;
+      # the one with the most examples that ran counts.
+      def example_counts(output)
+        text = output.gsub(ANSI, "").gsub(/[ \t\r]+$/, "")
+        summaries = text.scan(RSPEC_COUNTS) + text.scan(RSPEC_JSON_COUNTS) + text.scan(MINITEST_COUNTS)
+        summaries.map { |total, idle| [total.to_i - idle.to_i, idle.to_i] }.max_by(&:first)
+      end
+
+      def framework
+        return profile.test_framework unless profile.test_framework == :none
+
+        File.directory?(File.join(root, "spec")) ? :rspec : :minitest
+      end
+
+      def command
+        return configured_command if configured_command
+        return ["bin/rails", "test"] if framework == :minitest
+        return ["bin/rspec"] if executable?("bin/rspec")
+
+        %w[bundle exec rspec]
+      end
+
+      def rspec_failures(output)
+        output.lines.map(&:strip).grep(RSPEC_FAILURE)
+      end
+
+      def minitest_failures(output)
+        lines = output.lines.map(&:strip)
+        lines.each_with_index.filter_map do |line, index|
+          next unless line.match?(MINITEST_HEADER)
+
+          test = lines[index + 1].to_s.delete_suffix(":")
+          location = test[/\[(.+?)\]\z/, 1] || lines[(index + 2)..].find { |rest| rest.match?(MINITEST_RERUN) }&.split&.last
+          test = test.sub(/\s*\[.+?\]\z/, "")
+          location ? "#{line} #{test} [#{location}]" : "#{line} #{test}"
+        end
+      end
+    end
+
     # Runs the tests mapped to the changed files.
     #
     # | Changed file                           | RSpec                            | Minitest                                       |
@@ -15,15 +81,9 @@ module RailsAgentHarness
     #
     # Only test files that exist are kept, without duplicates.
     class Tests < Base
-      check_name "tests"
+      include TestExecution
 
-      # `rspec ./spec/models/post_spec.rb:12 # Post validates title`
-      RSPEC_FAILURE = %r{\Arspec \./\S+:\d+}
-      RSPEC_SUMMARY = /\d+ examples?, (\d+) failures?/
-      # Rails' Minitest reporter prints `Failure:`/`Error:` followed by the test name and,
-      # for failures, `[file:line]`.
-      MINITEST_HEADER = /\A(Failure|Error):\z/
-      MINITEST_RERUN = %r{\Abin/rails test \S+:\d+\z}
+      check_name "tests"
 
       def self.map(files, framework:, root:)
         mapped = files.flat_map { |file| candidates(file, framework) }
@@ -56,50 +116,7 @@ module RailsAgentHarness
         tests = self.class.map(files, framework: framework, root: root)
         return skip("no tests mapped to changed files") if tests.empty?
 
-        result = run(command + tests)
-        return pass(pluralize(tests.size, "test file")) if result.success?
-
-        details = (framework == :rspec) ? rspec_failures(result.output) : minitest_failures(result.output)
-        return failure("exit status #{result.exit_status}", tail(result.output)) if details.empty?
-
-        failure(pluralize(details.size, "failure"), details)
-      end
-
-      private
-
-      # The detected framework; with a custom command but no detected framework, guess from
-      # the directories present.
-      def framework
-        return profile.test_framework unless profile.test_framework == :none
-
-        File.directory?(File.join(root, "spec")) ? :rspec : :minitest
-      end
-
-      def command
-        return configured_command if configured_command
-        return ["bin/rails", "test"] if framework == :minitest
-        return ["bin/rspec"] if executable?("bin/rspec")
-
-        %w[bundle exec rspec]
-      end
-
-      def rspec_failures(output)
-        output.lines.map(&:strip).grep(RSPEC_FAILURE)
-      end
-
-      # "Failure: PostTest#test_title [test/models/post_test.rb:5]". Errors carry no location
-      # on the name line, so it comes from the rerun line Rails prints after each failure
-      # (`bin/rails test test/models/post_test.rb:8`).
-      def minitest_failures(output)
-        lines = output.lines.map(&:strip)
-        lines.each_with_index.filter_map do |line, index|
-          next unless line.match?(MINITEST_HEADER)
-
-          test = lines[index + 1].to_s.delete_suffix(":")
-          location = test[/\[(.+?)\]\z/, 1] || lines[(index + 2)..].find { |rest| rest.match?(MINITEST_RERUN) }&.split&.last
-          test = test.sub(/\s*\[.+?\]\z/, "")
-          location ? "#{line} #{test} [#{location}]" : "#{line} #{test}"
-        end
+        run_tests(tests, pluralize(tests.size, "test file"))
       end
     end
   end

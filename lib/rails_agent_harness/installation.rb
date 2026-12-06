@@ -6,6 +6,7 @@ require "digest"
 module RailsAgentHarness
   module Installation
     PATH = "config/agent_harness_clients.json"
+    MANIFEST = File.expand_path("../generators/agent_harness/install/templates/clients.json", __dir__)
 
     def self.instruction_digest(text)
       Digest::SHA256.hexdigest(text.scan(/<!-- BEGIN rails_agent_harness -->.*?<!-- END rails_agent_harness -->/m).join("\n"))
@@ -61,9 +62,35 @@ module RailsAgentHarness
           problems << "#{relative}: invalid JSON"
         end
       end
-      problems
+      problems.concat(fail_open_hooks(root, expected.fetch("hooks")))
     rescue JSON::ParserError, TypeError, NoMethodError
       ["#{PATH}: invalid installation manifest"]
+    end
+
+    # Managed hooks that must block the tool call when they crash or time out (Cursor's
+    # `failClosed`, as the packaged client manifest sets it) and don't say so, in the client
+    # hook files this installation manages. Installations made before the option was used are
+    # held to it too.
+    def self.fail_open_hooks(root, managed)
+      JSON.parse(File.read(MANIFEST, encoding: "UTF-8")).fetch("clients").each_value.flat_map do |client|
+        relative = client.fetch("path")
+        next [] unless managed.key?(relative) && installed_file?(root, relative)
+
+        settings = JSON.parse(File.read(File.join(root, relative), encoding: "UTF-8"))
+        hooks = settings.is_a?(Hash) ? settings["hooks"] : nil
+        client.fetch("config").fetch("hooks").flat_map do |event, entries|
+          installed = (hooks.is_a?(Hash) && hooks[event].is_a?(Array)) ? hooks[event].grep(Hash) : []
+          entries.select { |entry| entry["failClosed"] == true }.filter_map do |entry|
+            command = entry.fetch("command")
+            matching = installed.select { |hook| hook["command"].is_a?(String) && hook["command"].include?(command) }
+            next if matching.empty? || matching.all? { |hook| hook["failClosed"] == true }
+
+            "#{relative}: the #{event} hook `#{command}` must set \"failClosed\": true, or the client lets the tool call through when the hook fails; set it (the installer adds it when the key is missing)"
+          end
+        end
+      rescue JSON::ParserError
+        []
+      end
     end
 
     def self.installed_file?(root, relative)

@@ -3,6 +3,7 @@
 require "bundler"
 require "erb"
 require "yaml"
+require "rails_agent_harness"
 
 module RailsAgentHarness
   # What AppDetector found out about a host app.
@@ -110,13 +111,20 @@ module RailsAgentHarness
       end
     end
 
-    # Gem name => version string, from the lockfile.
+    # Gem name => version string, from the lockfile; empty without one. A lockfile that is
+    # there but can't be read is an error: treating it as "no gems" would report RuboCop and
+    # Brakeman as not installed and skip their checks.
     def gems
       @gems ||= begin
         lockfile = File.read(path("Gemfile.lock"), encoding: "UTF-8")
-        Bundler::LockfileParser.new(lockfile).specs.to_h { |spec| [spec.name, spec.version.to_s] }
-      rescue SystemCallError, Bundler::LockfileError
+        specs = Bundler::LockfileParser.new(lockfile).specs
+        raise Bundler::LockfileError, "it lists no gems" if specs.empty?
+
+        specs.to_h { |spec| [spec.name, spec.version.to_s] }
+      rescue Errno::ENOENT
         {}
+      rescue SystemCallError, Bundler::LockfileError => e
+        raise Error, "Gemfile.lock can't be read (#{e.message.lines.first.to_s.strip})"
       end
     end
 

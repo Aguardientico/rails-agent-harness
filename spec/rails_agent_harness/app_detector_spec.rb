@@ -92,12 +92,19 @@ RSpec.describe RailsAgentHarness::AppDetector do
       expect(profile.rails_version).to be_nil
     end
 
-    it "treats a malformed lockfile as no gems" do
+    it "raises on a lockfile it can't parse, never reading it as no gems" do
       write("Gemfile.lock", "GEM\n  specs:\n    <<<<<<< HEAD\n")
       hide_const("Rails") if defined?(Rails)
 
-      expect(profile.rails_version).to be_nil
-      expect(profile.rubocop?).to be(false)
+      expect { profile }.to raise_error(RailsAgentHarness::Error, "Gemfile.lock can't be read (Your Gemfile.lock contains merge conflicts.)")
+    end
+
+    it "raises on a lockfile that lists no gems" do
+      ["", "not a lockfile\n"].each do |contents|
+        write("Gemfile.lock", contents)
+
+        expect { described_class.new(root).detect }.to raise_error(RailsAgentHarness::Error, "Gemfile.lock can't be read (it lists no gems)")
+      end
     end
   end
 

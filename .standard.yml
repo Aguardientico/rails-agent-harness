@@ -1,6 +1,7 @@
 ruby_version: 3.3
 ignore:
-  - "spec/dummy/db/schema.rb"
-  - "demo/scenario/**/*"
+  # The careless change the demo shows bin/agent-check catching: its offenses are the point.
+  - "demo/scenario/bad_change/**/*"
+  # Not this repository's code: scratch output and the gems CI installs under vendor/bundle.
   - "tmp/**/*"
   - "vendor/**/*"

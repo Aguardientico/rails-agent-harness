@@ -38,7 +38,7 @@
 - File paths and uploads built from user input (`File.read(params[:path])`, `send_file`) → validate against an allow-list.
 - `Marshal.load` or `YAML.load` of untrusted data → `JSON.parse` or `YAML.safe_load`.
 <% if profile.brakeman? -%>
-- Run `<%= security_command %>` and treat new warnings as findings.
+- Run `<%= security_command %>` and treat every warning it reports as a finding.
 <% end -%>
 
 **Tests**

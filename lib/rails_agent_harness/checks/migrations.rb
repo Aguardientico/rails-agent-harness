@@ -34,7 +34,7 @@ module RailsAgentHarness
         return added & files if added
 
         ChangedFiles.new(root, base_branch: config.base_branch).added & files
-      rescue Error
+      rescue Git::NotARepository
         files
       end
     end

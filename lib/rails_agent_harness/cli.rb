@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
 require "json"
-require "open3"
 require "optparse"
 require "rails_agent_harness"
 require "rails_agent_harness/app_detector"
 require "rails_agent_harness/changed_files"
+require "rails_agent_harness/deadline"
 require "rails_agent_harness/guards/migration_guard"
 require "rails_agent_harness/paths"
 require "rails_agent_harness/runner"
@@ -24,7 +24,8 @@ module RailsAgentHarness
   #   bin/agent-check review-context     review rules from the base branch and a checklist for the diff
   #   bin/agent-check hook EVENT         Claude Code hook: exit 0 (pass or nothing to check),
   #                                      2 (check failure or blocked call, reason on stderr; also
-  #                                      a pre-tool guard that could not run) or 1 (the hook failed)
+  #                                      a pre-tool guard that could not run and any hook that ran
+  #                                      out of time) or 1 (the hook failed)
   class CLI
     # Hook event (as passed on the command line) => method handling it.
     HOOKS = {"pre-tool-use" => :pre_tool_use_hook, "pre-shell" => :pre_shell_hook, "post-tool-use" => :post_tool_use_hook, "stop" => :stop_hook}
@@ -32,24 +33,28 @@ module RailsAgentHarness
     BLOCKING_HOOKS = %w[pre-tool-use pre-shell].freeze
 
     # `root` is the app directory; the generated binstub passes its own app so the right app is
-    # checked even when it lives in a subdirectory of a larger repository.
-    def self.start(argv, stdin: $stdin, stdout: $stdout, stderr: $stderr, env: ENV, root: nil)
-      new(stdin: stdin, stdout: stdout, stderr: stderr, env: env, root: root).run(argv.dup)
+    # checked even when it lives in a subdirectory of a larger repository. `started` is when the
+    # process started (monotonic clock), so hook deadlines count the time taken to load.
+    # `terminate` ends the process once a hook has answered for an expired deadline.
+    def self.start(argv, stdin: $stdin, stdout: $stdout, stderr: $stderr, env: ENV, root: nil, started: nil, terminate: nil)
+      new(stdin: stdin, stdout: stdout, stderr: stderr, env: env, root: root, started: started, terminate: terminate).run(argv.dup)
     end
 
-    def initialize(stdin:, stdout:, stderr:, env:, root: nil)
+    def initialize(stdin:, stdout:, stderr:, env:, root: nil, started: nil, terminate: nil)
       @stdin = stdin
       @stdout = stdout
       @stderr = stderr
       @env = env
       @root = File.expand_path(RailsAgentHarness.utf8(root)) if root
+      @started = started
+      # The abandoned work may be stuck where Ruby can't interrupt it, so the process leaves
+      # without waiting for it.
+      @terminate = terminate || ->(status) { exit!(status) }
     end
 
     def run(argv)
-      return hook(argv[1]) if argv.first == "hook"
-      if argv.first == "client-hook"
-        return ClientHook.new(root: root, stdout: @stdout, stderr: @stderr).call(argv[1], argv[2], @stdin)
-      end
+      return claude_hook(argv[1]) if argv.first == "hook"
+      return client_hook(argv[1], argv[2]) if argv.first == "client-hook"
       if argv == ["verify-install"]
         problems = Installation.verify(root)
         begin
@@ -80,13 +85,14 @@ module RailsAgentHarness
       if options[:files]
         files = options[:files]
         # With --base, "added" (for the migrations check) is worked out against that branch;
-        # outside a git repository the check falls back on its own.
+        # outside a git repository the check falls back on its own. A repository that git
+        # can't read is an error, not a missing one.
         if options[:base]
           added = begin
             changes = ChangedFiles.new(root, base_branch: options[:base])
             warn_unresolved_base(changes, options[:base])
             changes.added
-          rescue Error => e
+          rescue Git::NotARepository => e
             @stderr.puts "agent-check: warning: --base #{options[:base]}: #{e.message}; working out added files without it"
             nil
           end
@@ -113,6 +119,7 @@ module RailsAgentHarness
       changes = ChangedFiles.new(root, base_branch: base)
       warn_unresolved_base(changes, options[:base]) if options[:base]
       before = Evidence.fingerprint(root, changes)
+      unresolved = changes.base_problem
       report = runner(config, changes.list, Checks.registry.map(&:check_name), added: changes.added, changes: changes).call
       @stdout.puts report.to_s(max_lines: config.max_output_lines, verbose: options[:verbose])
       if Evidence.fingerprint(root, ChangedFiles.new(root, base_branch: base)) != before
@@ -122,7 +129,8 @@ module RailsAgentHarness
 
       record = Evidence.new(root).write(report: report, fingerprint: before, changes: changes, base_branch: base)
       if !record["base_resolved"] || record["on_base"]
-        @stdout.puts "agent-check verify: warning: this ran on #{base} itself or without it, so it checked only uncommitted changes; " \
+        reason = record["base_resolved"] ? "this ran on #{base} itself" : "#{base} didn't resolve (#{unresolved})"
+        @stdout.puts "agent-check verify: warning: #{reason}, so it checked only uncommitted changes; " \
           "the publishing gate and stamp need a verify on a branch made from #{base}."
       end
       if report.failed?
@@ -202,11 +210,11 @@ module RailsAgentHarness
     end
 
     # An explicit --base that doesn't resolve falls back to HEAD (only uncommitted changes);
-    # say so instead of silently checking less than asked.
+    # say so, and why, instead of silently checking less than asked.
     def warn_unresolved_base(changes, base)
       return if changes.base_found?
 
-      @stderr.puts "agent-check: warning: --base #{base}: neither #{base} nor origin/#{base} exists; comparing against HEAD"
+      @stderr.puts "agent-check: warning: --base #{base}: #{changes.base_problem}; comparing against HEAD"
     end
 
     def usage_error(message)
@@ -220,18 +228,78 @@ module RailsAgentHarness
       end
     end
 
-    def hook(event)
-      handler = HOOKS[event]
-      unless handler
+    def claude_hook(event)
+      unless HOOKS.key?(event)
         @stderr.puts "agent-check: unknown hook #{event.inspect} (expected #{HOOKS.keys.join(", ")})"
         return 1
       end
 
-      payload = read_hook_payload or return hook_failed(event, "the hook input could not be read")
-      send(handler, payload)
+      expired = lambda do |seconds|
+        diagnose "agent-check: the #{event} hook did not finish within #{format("%g", seconds)}s, so nothing was checked" \
+          "#{" and the call is blocked" if BLOCKING_HOOKS.include?(event)}. Run bin/agent-check yourself to see what is slow, then try again.\n"
+        2
+      end
+      within_deadline("claude", "bin/agent-check hook #{event}", expired) do |stdout, stderr|
+        self.class.new(stdin: @stdin, stdout: stdout, stderr: stderr, env: @env, root: root).hook(event)
+      end
     rescue => e
       hook_failed(event, "#{e.class}: #{e.message}")
     end
+
+    def client_hook(client, phase)
+      adapter = ClientHook.new(root: @root, stdout: @stdout, stderr: @stderr)
+      raise ArgumentError, "unknown client hook" unless ClientHook.known?(client, phase)
+
+      within_deadline(client, "client-hook #{client} #{phase}", ->(seconds) { adapter.timed_out(client, phase, seconds) }) do |stdout, stderr|
+        ClientHook.new(root: root, stdout: stdout, stderr: stderr).call(client, phase, @stdin)
+      end
+    rescue => e
+      raise unless ClientHook.known?(client, phase)
+
+      adapter.failed(client, phase, e)
+    end
+
+    # Runs a hook under its deadline. The hook writes to buffers, so the client reads either
+    # its whole answer or, when the deadline passes first, only the answer `expired` gives.
+    def within_deadline(client, signature, expired)
+      deadline = Deadline.for(root: root, client: client, signature: signature, started: @started)
+      stdout = StringIO.new
+      stderr = StringIO.new
+      status = deadline.run { yield stdout, stderr }
+      if status.equal?(Deadline::EXPIRED)
+        begin
+          status = expired.call(deadline.seconds)
+          @stdout.flush if @stdout.respond_to?(:flush)
+        ensure
+          deadline.stop
+        end
+        return @terminate.call(status)
+      end
+
+      diagnose(stderr.string)
+      @stdout.print stdout.string
+      status
+    end
+
+    # The hook's stderr. The answer on stdout is what the client acts on, so a stderr that
+    # can't be written to never gets in its way.
+    def diagnose(text)
+      @stderr.print text
+      @stderr.flush if @stderr.respond_to?(:flush)
+    rescue IOError, SystemCallError
+      nil
+    end
+
+    protected
+
+    def hook(event)
+      payload = read_hook_payload or return hook_failed(event, "the hook input could not be read")
+      send(HOOKS.fetch(event), payload)
+    rescue => e
+      hook_failed(event, "#{e.class}: #{e.message}")
+    end
+
+    private
 
     # A hook that could not do its job says so and never exits 0: a guard that runs before a
     # tool blocks the call (exit 2), since it could not check it; the others exit 1.
@@ -332,8 +400,12 @@ module RailsAgentHarness
       @root ||= begin
         dir = @env["CLAUDE_PROJECT_DIR"].to_s
         if dir.empty?
-          output, status = Open3.capture2e("git", "rev-parse", "--show-toplevel")
-          dir = status.success? ? RailsAgentHarness.utf8(output).strip : Dir.pwd
+          dir = begin
+            Git.repository!(Dir.pwd)
+            Git.run(Dir.pwd, "rev-parse", "--show-toplevel").strip
+          rescue Git::NotARepository
+            Dir.pwd
+          end
         end
         File.expand_path(RailsAgentHarness.utf8(dir))
       end

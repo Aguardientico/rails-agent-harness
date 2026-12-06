@@ -92,11 +92,32 @@ RSpec.describe RailsAgentHarness::CLI do
     it "falls back gracefully when --base doesn't resolve with --files" do
       use_checks(RailsAgentHarness::Checks::Migrations)
       touch(root, "db/migrate/20261030120000_add_x.rb", "class AddX < ActiveRecord::Migration[8.1]\nend\n")
-      allow(RailsAgentHarness::ChangedFiles).to receive(:new).and_raise(RailsAgentHarness::Error, "not a git repository")
+      allow(RailsAgentHarness::ChangedFiles).to receive(:new).and_raise(RailsAgentHarness::Git::NotARepository, "not a git repository")
 
       expect(run_cli("--files", "db/migrate/20261030120000_add_x.rb", "--base", "nope")).to eq(1)
       expect(stdout.string).to include("migration added but db/schema.rb not updated")
       expect(stderr.string).to eq("agent-check: warning: --base nope: not a git repository; working out added files without it\n")
+    end
+
+    it "stops on a git failure instead of treating the base branch as missing" do
+      use_checks(RailsAgentHarness::Checks::Migrations)
+      touch(root, "db/migrate/20261030120000_add_x.rb", "class AddX < ActiveRecord::Migration[8.1]\nend\n")
+      File.write(File.join(root, ".git/refs/heads/broken"), "#{"1" * 40}\n")
+
+      [["--files", "db/migrate/20261030120000_add_x.rb", "--base", "broken"], ["--base", "broken"], ["verify", "--base", "broken"]].each do |argv|
+        expect(run_cli(*argv)).to eq(1)
+        expect(stderr.string).to eq("agent-check: RailsAgentHarness::Error: git: broken exists but is not a commit git can read (git fsck shows what is broken)\n")
+        expect(stdout.string).to be_empty
+      end
+      expect(File).not_to exist(File.join(root, RailsAgentHarness::Evidence::PATH))
+    end
+
+    it "says when the base branch exists but shares no history with HEAD" do
+      git(root, "checkout", "-q", "--orphan", "island")
+      git(root, "commit", "-q", "--allow-empty", "-m", "island")
+
+      expect(run_cli("--base", "main")).to eq(0)
+      expect(stderr.string).to eq("agent-check: warning: --base main: main shares no history with HEAD; comparing against HEAD\n")
     end
 
     it "warns when --base doesn't exist in the repository" do

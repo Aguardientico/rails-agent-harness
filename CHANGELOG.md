@@ -30,7 +30,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shell hooks for Claude Code, Codex CLI, Copilot, Cursor and Gemini CLI gate
   `git push` and `gh pr create` on a clean tree and current passing evidence.
 
+- Hooks keep their own deadline and answer before the client's timeout: each reads that
+  timeout from the app's client configuration (the installer's value otherwise), keeps a
+  20% margin (2 to 15 seconds) counted from process start, stops its subprocesses when
+  the deadline passes and answers in the client's protocol. Pre-edit guards and the
+  publishing gate deny the call; post-edit and stop hooks report that nothing was
+  checked. `bin/agent-check` now records its start time before loading Bundler, so
+  re-run the installer to refresh it.
+- Cursor's `preToolUse` hooks set `failClosed: true`, so Cursor blocks the tool call when
+  the hook crashes, can't start, times out or prints nothing. Re-running the installer
+  adds it to hooks installed earlier (keeping custom timeouts) and `verify-install`
+  reports a managed Cursor hook without it. `spec/integration/cursor_hooks_spec.rb` runs
+  the installed Cursor commands against the rules of Cursor's hooks reference.
+- `test_hygiene` also flags tests a change stops from running: `skip` and `pending`
+  calls and metadata, `xit`/`xdescribe` and the other `x` forms, examples without a
+  body, and focus (`fit`/`fdescribe`, `focus: true`, `:focus`, minitest-focus).
+
 ### Changed
+
+- **Breaking:** the `flows` check runs each flow test file on its own and fails unless
+  the RSpec or Minitest summary shows that at least one example ran. An exit status of 0
+  with no examples, with every example skipped, pending or filtered out, or with no
+  summary in the output passed before. An affected flow with no test framework and no
+  command fails instead of being skipped.
+- **Breaking:** a failing git command is no longer read as "the base branch doesn't
+  exist". Only git's own answer (no such ref, or no shared history with `HEAD`, each
+  reported as such) falls back to comparing against `HEAD`; a ref to a missing object, a
+  corrupt repository or a `git` that fails, is killed or can't run stops `agent-check`,
+  `verify`, `stamp`, `review-context` and the publishing gate with the error. With
+  `--files`, only a directory outside any repository falls back; evidence whose base
+  branch has stopped resolving is rejected; a failing branch listing no longer resets the
+  count of failed rounds.
 
 - The packaged `clients.json` manifest lists `skill_dirs` and `skills`, with a
   list of Claude hook entries per event.

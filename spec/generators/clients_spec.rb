@@ -81,6 +81,113 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "client installation"
     expect(copilot).to eq(["./bin/agent-check client-hook copilot pre", "./bin/agent-check client-hook copilot gate"])
   end
 
+  it "makes Cursor block the tool call when a permission hook fails, and only those hooks" do
+    hooks = manifest.dig("clients", "cursor", "config", "hooks")
+    expect(hooks.fetch("preToolUse").map { |hook| hook["failClosed"] }).to eq([true, true])
+    expect((hooks.fetch("afterFileEdit") + hooks.fetch("stop")).map { |hook| hook.key?("failClosed") }).to eq([false, false]),
+      "failClosed also blocks on no output, and these hooks print nothing when the checks pass"
+    expect(JSON.generate(manifest.fetch("clients").except("cursor")) + JSON.generate(manifest.fetch("claude_hooks"))).not_to include("failClosed")
+  end
+
+  it "adds failClosed to Cursor hooks installed before the option existed, and reports its removal" do
+    install
+    path = File.join(@root, ".cursor/hooks.json")
+    config = JSON.parse(File.read(path))
+    config["hooks"]["preToolUse"].each { |hook| hook.delete("failClosed") }
+    config["hooks"]["preToolUse"].last["timeout"] = 45
+    File.write(path, JSON.generate(config))
+    problem = "must set \"failClosed\": true, or the client lets the tool call through when the hook fails; set it (the installer adds it when the key is missing)"
+    expect(RailsAgentHarness::Installation.verify(@root)).to eq([
+      ".cursor/hooks.json: the preToolUse hook `./bin/agent-check client-hook cursor pre` #{problem}",
+      ".cursor/hooks.json: the preToolUse hook `./bin/agent-check client-hook cursor gate` #{problem}"
+    ])
+
+    install
+    upgraded = JSON.parse(File.read(path)).dig("hooks", "preToolUse")
+    expect(upgraded.map { |hook| hook.values_at("command", "timeout", "failClosed") }).to eq([
+      ["./bin/agent-check client-hook cursor pre", 60, true], ["./bin/agent-check client-hook cursor gate", 45, true]
+    ])
+    expect(RailsAgentHarness::Installation.verify(@root)).to be_empty
+
+    upgraded.first["failClosed"] = false
+    File.write(path, JSON.generate("version" => 1, "hooks" => JSON.parse(File.read(path)).fetch("hooks").merge("preToolUse" => upgraded)))
+    expect { install }.to raise_error(SystemExit)
+    expect(JSON.parse(File.read(path)).dig("hooks", "preToolUse", 0, "failClosed")).to be(false), "a value the app set is kept, and reported"
+    expect(RailsAgentHarness::Installation.verify(@root)).to eq([".cursor/hooks.json: the preToolUse hook `./bin/agent-check client-hook cursor pre` #{problem}"])
+
+    config = JSON.parse(File.read(path))
+    config["hooks"]["afterFileEdit"] << {"command" => "./bin/agent-check client-hook cursor pre", "failClosed" => true}
+    File.write(path, JSON.generate(config))
+    expect(RailsAgentHarness::Installation.verify(@root).size).to eq(1), "the same command under another event doesn't make preToolUse fail closed"
+
+    config["hooks"]["preToolUse"].first.merge!("command" => "./bin/agent-check client-hook cursor pre --", "failClosed" => false)
+    File.write(path, JSON.generate(config))
+    expect(RailsAgentHarness::Installation.verify(@root).size).to eq(1), "an edited command that still counts as installed is held to failClosed too"
+  end
+
+  it "upgrades a managed Cursor hook the app wrapped, without adding it again" do
+    install
+    path = File.join(@root, ".cursor/hooks.json")
+    config = JSON.parse(File.read(path))
+    config["hooks"]["preToolUse"].first.merge!("command" => "exec ./bin/agent-check client-hook cursor pre").delete("failClosed")
+    File.write(path, JSON.generate(config))
+    expect(RailsAgentHarness::Installation.verify(@root).size).to eq(1)
+
+    install
+    expect(JSON.parse(File.read(path)).dig("hooks", "preToolUse").map { |hook| hook.values_at("command", "failClosed") }).to eq([
+      ["exec ./bin/agent-check client-hook cursor pre", true], ["./bin/agent-check client-hook cursor gate", true]
+    ])
+    expect(RailsAgentHarness::Installation.verify(@root)).to be_empty
+  end
+
+  it "keeps the options of the other clients' hooks as the app left them" do
+    install
+    path = File.join(@root, ".codex/hooks.json")
+    config = JSON.parse(File.read(path))
+    config["hooks"]["PreToolUse"].each { |group| group.delete("matcher") }
+    File.write(path, JSON.generate(config))
+    install
+
+    expect(JSON.parse(File.read(path))).to eq(config)
+  end
+
+  it "holds installations made before failClosed was used to it, and only where Cursor hooks are managed" do
+    install
+    manifest_path = File.join(@root, "config/agent_harness_clients.json")
+    expect(JSON.parse(File.read(manifest_path)).keys).to eq(%w[version files instructions hooks required])
+    path = File.join(@root, ".cursor/hooks.json")
+    legacy = JSON.parse(File.read(path))
+    legacy["hooks"]["preToolUse"].each { |hook| hook.delete("failClosed") }
+    File.write(path, JSON.generate(legacy))
+    expect(RailsAgentHarness::Installation.verify(@root).size).to eq(2)
+
+    FileUtils.rm_rf(@root)
+    FileUtils.mkdir_p(@root)
+    install(%w[--skip-client-hooks])
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, JSON.generate(legacy))
+    expect(RailsAgentHarness::Installation.verify(@root)).to be_empty
+  end
+
+  it "gives every hook its own deadline, at least two seconds before the client's timeout" do
+    require "rails_agent_harness/deadline"
+    hooks = manifest.fetch("clients").flat_map do |client, entry|
+      entry.dig("config", "hooks").values.flatten(1).flat_map { |group| group.fetch("hooks", [group]) }.map do |hook|
+        timeout = hook["timeout"] || hook.fetch("timeoutSec")
+        [client, (hook["command"] || hook.fetch("bash"))[/client-hook \w+ \w+\z/], (client == "gemini") ? timeout / 1000.0 : timeout]
+      end
+    end
+    hooks += manifest.fetch("claude_hooks").values.flatten(1).flat_map { |group| group.fetch("hooks") }.map do |hook|
+      ["claude", hook.fetch("command")[%r{bin/agent-check hook [\w-]+}], hook.fetch("timeout")]
+    end
+
+    expect(hooks.size).to eq(20)
+    hooks.each do |client, signature, timeout|
+      deadline = RailsAgentHarness::Deadline.for(root: @root, client: client, signature: signature).seconds
+      expect(timeout - deadline).to be_between(2, 15), "#{client} #{signature}: #{deadline}s of #{timeout}s"
+    end
+  end
+
   it "seeds REVIEW.md and the feature map once and never checks or overwrites them" do
     install
     expect(File.read(File.join(@root, "REVIEW.md"))).to include("# Review rules", "bin/agent-check review-context")

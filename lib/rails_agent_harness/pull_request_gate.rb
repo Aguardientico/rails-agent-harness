@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "open3"
 require "rails_agent_harness"
 require "rails_agent_harness/changed_files"
 require "rails_agent_harness/configuration"
@@ -185,12 +184,9 @@ module RailsAgentHarness
 
     # Tracked files with staged or unstaged changes and untracked files, root-relative.
     def uncommitted
+      Git.repository!(@root)
       paths = [%w[diff HEAD --name-only --relative -z], %w[ls-files --others --exclude-standard -z]].flat_map do |args|
-        output, status = Open3.capture2e("git", "-c", "core.quotepath=false", *args, chdir: @root)
-        output = RailsAgentHarness.utf8(output)
-        raise Error, "git #{args.first} failed: #{output.strip}" unless status.success?
-
-        output.split("\0")
+        Git.run(@root, *args).split("\0")
       end
       paths.uniq.reject { |path| path.empty? || Evidence.own?(path) }
     end

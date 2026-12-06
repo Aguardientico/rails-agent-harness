@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-require "open3"
 require "rails_agent_harness"
+require "rails_agent_harness/git"
 
 module RailsAgentHarness
   # Files that differ from the merge base with the base branch: committed on this branch,
@@ -15,9 +15,7 @@ module RailsAgentHarness
     def initialize(root, base_branch:)
       @root = root.to_s
       @base_branch = base_branch
-      git!("rev-parse", "--is-inside-work-tree") do
-        raise Error, "#{@root} is not a git repository; bin/agent-check needs git to find changed files"
-      end
+      Git.repository!(@root)
     end
 
     # Existing files that were added, copied, modified or renamed since the merge base,
@@ -66,30 +64,58 @@ module RailsAgentHarness
 
     # The base branch ref that resolved (`main` or `origin/main`), or nil.
     def base_ref
-      return @base_ref if defined?(@base_ref)
-
-      @base_ref = [@base_branch, "origin/#{@base_branch}"].find { |base| git("merge-base", "HEAD", base) }
+      base.first
     end
 
-    # `git merge-base HEAD <base>`, then against `origin/<base>`; the HEAD commit when neither
-    # resolves (e.g. on the base branch without a remote), or the empty tree before the first commit.
+    # The merge base with the base branch (`<base>`, then `origin/<base>`). When neither exists,
+    # or neither shares history with HEAD, the HEAD commit; the empty tree before the first
+    # commit. A git failure is never taken for a missing branch: it raises.
     def merge_base
-      @merge_base ||= base_merge_base || git("rev-parse", "--verify", "--quiet", "HEAD")&.strip || EMPTY_TREE
+      @merge_base ||= base.last || head || EMPTY_TREE
     end
 
     # Whether the base branch (or origin/<base>) resolved, i.e. #merge_base didn't fall back.
     def base_found?
-      !base_merge_base.nil?
+      !base.last.nil?
+    end
+
+    # Why #merge_base fell back, or nil when the base branch resolved.
+    def base_problem
+      return if base_found?
+      return "this repository has no commits yet" unless head
+
+      @base_problem ||= begin
+        names = [@base_branch, "origin/#{@base_branch}"]
+        present = names.select { |name| Git.commit(@root, name) }
+        if present.empty?
+          "neither #{names.join(" nor ")} exists"
+        else
+          "#{present.join(" and ")} #{(present.size == 1) ? "shares" : "share"} no history with HEAD"
+        end
+      end
     end
 
     private
 
-    def base_merge_base
-      return @base_merge_base if defined?(@base_merge_base)
+    # [ref, merge base] of the first of `<base>` and `origin/<base>` that exists and shares
+    # history with HEAD; [nil, nil] when there is none.
+    def base
+      @base ||= begin
+        found = head && [@base_branch, "origin/#{@base_branch}"].lazy.filter_map do |name|
+          next unless Git.commit(@root, name)
 
-      @base_merge_base = [@base_branch, "origin/#{@base_branch}"].lazy
-        .filter_map { |base| git("merge-base", "HEAD", base)&.strip }
-        .find { |sha| !sha.empty? }
+          sha = Git.ask(@root, "merge-base", "HEAD", name)
+          [name, sha] if sha && !sha.empty?
+        end.first
+        found || [nil, nil]
+      end
+    end
+
+    # The HEAD commit, or nil before the first commit.
+    def head
+      return @head if defined?(@head)
+
+      @head = Git.commit(@root, "HEAD")
     end
 
     def untracked
@@ -105,22 +131,7 @@ module RailsAgentHarness
     end
 
     def git_output(*args)
-      git!(*args) { |output| raise Error, "git #{args.join(" ")} failed: #{output.strip}" }
-    end
-
-    # Output of a successful git command, or nil.
-    def git(*args)
-      output, status = Open3.capture2e("git", "-c", "core.quotepath=false", *args, chdir: @root)
-      status.success? ? RailsAgentHarness.utf8(output) : nil
-    end
-
-    # Output of a successful git command; otherwise yields the output to the block.
-    def git!(*args)
-      output, status = Open3.capture2e("git", "-c", "core.quotepath=false", *args, chdir: @root)
-      output = RailsAgentHarness.utf8(output)
-      status.success? ? output : yield(output)
-    rescue SystemCallError => e
-      yield(e.message)
+      Git.run(@root, *args)
     end
   end
 end

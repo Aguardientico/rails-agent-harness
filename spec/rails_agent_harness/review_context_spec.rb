@@ -30,15 +30,16 @@ RSpec.describe RailsAgentHarness::ReviewContext do
   it "raises when git can't read REVIEW.md from the base, never reporting that as no rules" do
     with_git_repo("REVIEW.md" => "# Rules\n- Base rule\n") do |root|
       git(root, "checkout", "-q", "-b", "feature")
-      failed = instance_double(Process::Status, success?: false)
-      allow(Open3).to receive(:capture3).and_call_original
-      allow(Open3).to receive(:capture3).with("git", "show", "main:./REVIEW.md", anything).and_return(["", "fatal: unable to read blob\n", failed])
+      failed = instance_double(Process::Status, success?: false, exitstatus: 128, signaled?: false)
+      options = RailsAgentHarness::Git::OPTIONS
+      allow(RailsAgentHarness::Processes).to receive(:capture).and_call_original
+      allow(RailsAgentHarness::Processes).to receive(:capture).with("git", *options, "show", "main:./REVIEW.md", anything).and_return(["", "fatal: unable to read blob\n", failed])
 
-      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, "git show main:./REVIEW.md failed: fatal: unable to read blob")
+      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, "git show main:./REVIEW.md failed with exit status 128: fatal: unable to read blob")
 
-      allow(Open3).to receive(:capture3).with("git", "ls-tree", "--name-only", "main", "--", "REVIEW.md", anything).and_return(["", "fatal: unable to read tree\n", failed])
+      allow(RailsAgentHarness::Processes).to receive(:capture).with("git", *options, "ls-tree", "--name-only", "main", "--", "REVIEW.md", anything).and_return(["", "fatal: unable to read tree\n", failed])
 
-      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, "git ls-tree --name-only main -- REVIEW.md failed: fatal: unable to read tree")
+      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, "git ls-tree --name-only main -- REVIEW.md failed with exit status 128: fatal: unable to read tree")
     end
   end
 
@@ -46,8 +47,17 @@ RSpec.describe RailsAgentHarness::ReviewContext do
     with_git_repo("REVIEW.md" => "- Self-approved rule\n") do |root|
       text = context(root, base: "trunk").to_s
 
-      expect(text).to include("Neither trunk nor origin/trunk exists", "ask a human to confirm the rules")
+      expect(text).to include("The base branch trunk doesn't resolve (neither trunk nor origin/trunk exists)", "ask a human to confirm the rules")
       expect(text).not_to include("Self-approved rule")
+    end
+  end
+
+  it "raises when git can't read the base branch, never reporting that as a missing branch" do
+    with_git_repo("REVIEW.md" => "- Base rule\n") do |root|
+      git(root, "checkout", "-q", "-b", "feature")
+      File.write(File.join(root, ".git/refs/heads/main"), "#{"1" * 40}\n")
+
+      expect { context(root).to_s }.to raise_error(RailsAgentHarness::Error, /main exists but is not a commit git can read/)
     end
   end
 

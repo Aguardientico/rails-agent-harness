@@ -124,6 +124,8 @@ class SmokePackagedGem
 
   # The generated flow tests must load and fail on their own message in a fresh app, with
   # Minitest (the rails new default) and with RSpec, and pass through verify once written.
+  # Passing means an example ran: the same file with its example removed exits 0 and must fail
+  # the flows check.
   def verify_flows(app)
     verify_flow(app, "home", "test/system/home_test.rb", %w[bin/rails test], /^\s*flunk .*$/, "assert_equal 200, page.status_code")
 
@@ -148,11 +150,20 @@ class SmokePackagedGem
     verify(app, "#{id} flow skeleton", failing: %w[tests flows])
     path = File.join(app, test)
     File.write(path, File.read(path).sub(placeholder) { |line| "#{line[/^\s*/]}visit \"/up\"\n#{line[/^\s*/]}#{assertion}" })
-    verify(app, "#{id} flow written", failing: [])
+    written = File.read(path)
+    ran = verify(app, "#{id} flow written", failing: []).fetch("flows")[/(\d+) examples? ran/, 1].to_i
+    fail!("verify passed the #{id} flow without showing that an example ran") unless ran.positive?
+
+    File.write(path, written.sub(/(?:^\n)?^  (?:test|it) .*?^  end\n/m, ""))
+    run "#{test} (no examples)", [*command, test], chdir: app, expect: 0
+    summary = verify(app, "#{id} flow without examples", failing: %w[flows]).fetch("flows")
+    fail!("the flows check did not say that no example ran: #{summary}") unless summary == "1 problem"
+    File.write(path, written)
+    verify(app, "#{id} flow written again", failing: [])
   end
 
   # A fresh verify must fail exactly the `failing` checks, exit 1 when there are any and 0
-  # otherwise, and run every one of RAN: none may be skipped, Brakeman included. Brakeman also
+  # otherwise, and run every one of RAN (returns check name => summary): none may be skipped, Brakeman included. Brakeman also
   # judges the Ruby the app runs on, so on a Ruby with a known vulnerability the smoke fails
   # until Ruby is upgraded.
   def verify(app, label, failing:)
@@ -167,6 +178,9 @@ class SmokePackagedGem
 
     failed = statuses.select { |_, status| status == "fail" }.keys
     fail!("bin/agent-check verify (#{label}): expected #{failing} to fail, got #{failed}\n#{output}") unless failed == failing
+    fail!("bin/agent-check verify (#{label}) did not report that no example ran:\n#{output}") if failing == %w[flows] && !output.include?("no example ran")
+
+    JSON.parse(File.read(evidence)).fetch("checks").to_h { |check| [check.fetch("name"), check.fetch("summary")] }
   end
 
   def rails_new(app)

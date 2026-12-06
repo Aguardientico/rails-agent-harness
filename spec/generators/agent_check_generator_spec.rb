@@ -45,7 +45,8 @@ RSpec.describe AgentHarness::Generators::InstallGenerator, "bin/agent-check and 
       expect(File.executable?(binstub)).to be(true)
       expect(File.read(binstub)).to start_with("#!/usr/bin/env ruby\n# frozen_string_literal: true\n")
       expect(File.read(binstub)).to include('require "bundler/setup"', 'require "rails_agent_harness/cli"',
-        'exit RailsAgentHarness::CLI.start(ARGV, root: File.expand_path("..", __dir__))')
+        'exit RailsAgentHarness::CLI.start(ARGV, root: File.expand_path("..", __dir__), started: started)')
+      expect(File.read(binstub).lines[4]).to eq("started = Process.clock_gettime(Process::CLOCK_MONOTONIC)\n"), "the clock starts before Bundler loads"
     end
   end
 

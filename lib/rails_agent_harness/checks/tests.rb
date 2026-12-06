@@ -4,7 +4,10 @@ module RailsAgentHarness
   module Checks
     module TestExecution
       RSPEC_FAILURE = %r{\Arspec \./\S+:\d+}
-      RSPEC_SUMMARY = /\d+ examples?, (\d+) failures?/
+      ANSI = /\e\[[\d;]*m/
+      RSPEC_COUNTS = /^(\d+) examples?, \d+ failures?(?:, (\d+) pending)?(?:, \d+ errors? occurred outside of examples)?$/
+      RSPEC_JSON_COUNTS = /"summary":\{"duration":[\d.e+-]+,"example_count":(\d+),"failure_count":\d+,"pending_count":(\d+),"errors_outside_of_examples_count":\d+\}/
+      MINITEST_COUNTS = /^(\d+) (?:runs|tests), \d+ assertions, \d+ failures, \d+ errors, (\d+) skips$/
       MINITEST_HEADER = /\A(Failure|Error):\z/
       MINITEST_RERUN = %r{\Abin/rails test \S+:\d+\z}
 
@@ -14,10 +17,24 @@ module RailsAgentHarness
         result = run(command + tests)
         return pass(summary) if result.success?
 
-        details = (framework == :rspec) ? rspec_failures(result.output) : minitest_failures(result.output)
+        details = test_failures(result.output)
         return failure("exit status #{result.exit_status}", tail(result.output)) if details.empty?
 
         failure(pluralize(details.size, "failure"), details)
+      end
+
+      def test_failures(output)
+        (framework == :rspec) ? rspec_failures(output) : minitest_failures(output)
+      end
+
+      # [examples that ran, examples skipped or pending] from the RSpec or Minitest summary in
+      # `output`, the command's stdout (a whole line, colours aside; or the summary of RSpec's JSON formatter), or
+      # nil when it has none. A run split over several processes prints several summaries;
+      # the one with the most examples that ran counts.
+      def example_counts(output)
+        text = output.gsub(ANSI, "").gsub(/[ \t\r]+$/, "")
+        summaries = text.scan(RSPEC_COUNTS) + text.scan(RSPEC_JSON_COUNTS) + text.scan(MINITEST_COUNTS)
+        summaries.map { |total, idle| [total.to_i - idle.to_i, idle.to_i] }.max_by(&:first)
       end
 
       def framework

@@ -64,6 +64,56 @@ RSpec.describe RailsAgentHarness::Evidence do
     end
   end
 
+  it "rejects evidence whose base branch no longer resolves, and raises when git can't tell" do
+    with_git_repo do |root|
+      git(root, "checkout", "-q", "-b", "feature")
+      passed = RailsAgentHarness::Runner::Report.new(results: [], files: [], duration: 0)
+      evidence = described_class.new(root)
+      evidence.write(report: passed, fingerprint: fingerprint(root), changes: changes(root), base_branch: "main")
+      expect(evidence.status("main").ok).to be(true)
+
+      sha = File.read(File.join(root, ".git/refs/heads/main"))
+      File.write(File.join(root, ".git/refs/heads/main"), "#{"1" * 40}\n")
+      expect { evidence.status("main") }.to raise_error(RailsAgentHarness::Error, /main exists but is not a commit git can read/)
+
+      File.write(File.join(root, ".git/refs/heads/main"), sha)
+      git(root, "branch", "-q", "-D", "main")
+      expect(evidence.status("main")).to have_attributes(ok: false, message: a_string_starting_with("main no longer resolves (neither main nor origin/main exists)"))
+    end
+  end
+
+  it "raises instead of resetting the failed rounds when git can't list the branches" do
+    with_git_repo do |root|
+      failed = RailsAgentHarness::Runner::Report.new(results: [RailsAgentHarness::CheckResult.new(name: "tests", status: :fail)], files: [], duration: 0)
+      evidence = described_class.new(root)
+      write = -> { evidence.write(report: failed, fingerprint: "f", changes: changes(root), base_branch: "main") }
+      expect(write.call["failed_rounds"]).to eq(1)
+
+      status = instance_double(Process::Status, success?: false, exitstatus: 128, signaled?: false)
+      allow(RailsAgentHarness::Processes).to receive(:capture).and_call_original
+      allow(RailsAgentHarness::Processes).to receive(:capture).with("git", *RailsAgentHarness::Git::OPTIONS, "for-each-ref", any_args).and_return(["", "fatal: bad ref\n", status])
+
+      expect { write.call }.to raise_error(RailsAgentHarness::Error, /git for-each-ref .* failed with exit status 128: fatal: bad ref/)
+      expect(described_class.load(root)["failed_rounds"]).to eq(1)
+
+      allow(RailsAgentHarness::Processes).to receive(:capture).and_call_original
+      File.write(File.join(root, ".git/refs/heads/other"), "garbage\n")
+      expect { write.call }.to raise_error(RailsAgentHarness::Error, /gave an incomplete answer: warning: ignoring broken ref refs\/heads\/other/)
+      expect(described_class.load(root)["failed_rounds"]).to eq(1)
+    end
+  end
+
+  it "records a detached HEAD by its commit" do
+    with_git_repo do |root|
+      git(root, "checkout", "-q", "--detach")
+      passed = RailsAgentHarness::Runner::Report.new(results: [], files: [], duration: 0)
+      head = git(root, "rev-parse", "HEAD").strip
+
+      record = described_class.new(root).write(report: passed, fingerprint: "f", changes: changes(root), base_branch: "main")
+      expect(record).to include("branch" => head, "head" => head, "on_base" => false)
+    end
+  end
+
   it "counts failed rounds on a branch with no commits yet" do
     Dir.mktmpdir do |root|
       git(root, "init", "-q", "-b", "main")

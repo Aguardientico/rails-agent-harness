@@ -115,11 +115,13 @@
             {
               "command": "./bin/agent-check client-hook cursor pre",
               "timeout": 60,
+              "failClosed": true,
               "matcher": "^(Write|Delete)$"
             },
             {
               "command": "./bin/agent-check client-hook cursor gate",
               "timeout": 30,
+              "failClosed": true,
               "matcher": "^Shell$"
             }
           ],

@@ -226,7 +226,15 @@ module AgentHarness
           hooks[event] ||= []
           entries.each do |entry|
             commands = client_commands(entry)
-            hooks[event] << entry unless hooks[event].any? { |existing| (client_commands(existing) & commands).any? }
+            # The same test as verify-install: a managed command counts as installed also
+            # when the app wrapped it (`exec ./bin/agent-check ...`).
+            installed = hooks[event].select do |existing|
+              client_commands(existing).grep(String).any? { |command| commands.any? { |managed| command.include?(managed) } }
+            end
+            hooks[event] << entry if installed.empty?
+            # A hook installed before Cursor's failClosed was used gets it; a value the app set
+            # itself is kept, and verify-install reports it when it isn't true.
+            installed.grep(Hash).each { |existing| existing["failClosed"] = true unless existing.key?("failClosed") } if entry["failClosed"] == true
           end
         end
         return say_status(:identical, path, :blue) if File.exist?(full_path) && JSON.generate(settings) == original

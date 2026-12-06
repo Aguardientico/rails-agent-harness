@@ -23,7 +23,8 @@ checks:
     enabled: <%= profile.test_framework != :none %>
     # null = auto-detect (bundle exec rspec or bin/rails test).
     command: null
-  # Rejects sleep and retries added to tests (fix flaky tests at the root cause).
+  # Rejects sleep, retries and skipped, pending or focused tests added to tests (fix flaky
+  # tests at the root cause; a test that doesn't run verifies nothing).
   test_hygiene:
     enabled: true
   # Only in bin/agent-check verify: boots the app with eager loading (bin/rails zeitwerk:check).

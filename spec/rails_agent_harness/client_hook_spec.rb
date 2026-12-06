@@ -143,7 +143,8 @@ RSpec.describe RailsAgentHarness::ClientHook do
       end
 
       allow_any_instance_of(RailsAgentHarness::PullRequestGate).to receive(:check).and_raise(Errno::ENOENT, "git")
-      result = invoke(client, "gate", {"tool_name" => "Bash", "toolName" => "bash", "tool_input" => {"command" => "git push"}})
+      shell = {"codex" => "Bash", "copilot" => "bash", "cursor" => "Shell", "gemini" => "run_shell_command"}.fetch(client)
+      result = invoke(client, "gate", {"tool_name" => shell, "toolName" => shell, "tool_input" => {"command" => "git push"}, "toolArgs" => {"command" => "git push"}})
       expect(decision.call(result)).to eq("deny")
       expect(result.to_s).to include("the gate guard could not run (Errno::ENOENT")
 
@@ -161,6 +162,118 @@ RSpec.describe RailsAgentHarness::ClientHook do
       out = StringIO.new
       expect(described_class.new(root: @root, stdout: out, stderr: StringIO.new).call(client, "gate", reader)).to eq(0)
       expect(decision.call(JSON.parse(out.string))).to eq("deny")
+    end
+  end
+
+  describe "when the hook runs out of time" do
+    # The hook's own deadline (0.3s here) passes while the guard or the checks are stuck; the
+    # process then ends through `terminate` with the status the client must read.
+    def expire(client, phase, payload)
+      allow(RailsAgentHarness::Deadline).to receive(:for).and_return(RailsAgentHarness::Deadline.new(0.3))
+      @out = StringIO.new
+      @err = StringIO.new
+      @terminated = []
+      @status = RailsAgentHarness::CLI.start(["client-hook", client, phase], root: @root, stdin: StringIO.new(JSON.generate(payload)),
+        stdout: @out, stderr: @err, terminate: ->(status) { @terminated << status and status })
+      @out.string.empty? ? {} : JSON.parse(@out.string)
+    end
+
+    {"codex" => ["Bash", ->(result) { result.dig("hookSpecificOutput", "permissionDecision") }], "copilot" => ["bash", ->(result) { result["permissionDecision"] }],
+     "cursor" => ["Shell", ->(result) { result["permission"] }], "gemini" => ["run_shell_command", ->(result) { result["decision"] }]}.each do |client, (shell, decision)|
+      it "denies the call in #{client}'s protocol instead of leaving it to the client's timeout" do
+        allow_any_instance_of(RailsAgentHarness::PullRequestGate).to receive(:check) { sleep 30 }
+        result = expire(client, "gate", {"tool_name" => shell, "toolName" => shell, "tool_input" => {"command" => "git push"}, "toolArgs" => {"command" => "git push"}})
+
+        expect(decision.call(result)).to eq("deny")
+        expect(result.to_s).to include("blocked because the gate guard did not answer within 0.3s")
+        expect([@status, @terminated]).to eq([0, [0]])
+
+        allow_any_instance_of(RailsAgentHarness::Guards::MigrationGuard).to receive(:pre_tool_use) { sleep 30 }
+        result = expire(client, "pre", edit_payload(client, "app/models/post.rb"))
+
+        expect(decision.call(result)).to eq("deny")
+        expect(result.to_s).to include("blocked because the pre guard did not answer within 0.3s")
+        expect(@out.string.lines.size).to eq(1), "exactly one answer reaches the client"
+      end
+
+      it "reports unfinished post and stop checks in #{client}'s protocol" do
+        allow(RailsAgentHarness::CLI).to receive(:start).and_call_original
+        allow(RailsAgentHarness::CLI).to receive(:start).with(array_including("--files"), any_args) do
+          RailsAgentHarness::Processes.capture("ruby", "-e", "sleep 60", chdir: @root)
+        end
+        FileUtils.mkdir_p(File.join(@root, "app/models"))
+        File.write(File.join(@root, "app/models/post.rb"), "x\n")
+        payload = (client == "cursor") ? {"file_path" => "app/models/post.rb"} : edit_payload(client, "app/models/post.rb")
+        result = expire(client, "post", payload)
+
+        message = "agent-check: the post check did not finish within 0.3s, so this change is unchecked."
+        expect((client == "cursor") ? @err.string : result.to_s).to include(message)
+        expect(result).to eq({}) if client == "cursor"
+        expect(@terminated).to eq([0])
+
+        allow(RailsAgentHarness::CLI).to receive(:start).with([], any_args) { sleep 30 }
+        result = expire(client, "stop", {"status" => "completed", "loop_count" => 0})
+        expect(result.to_s).to include("the stop check did not finish within 0.3s")
+        expect(result.keys).to eq({"codex" => %w[decision reason], "copilot" => %w[decision reason], "cursor" => %w[followup_message], "gemini" => %w[decision reason]}.fetch(client))
+      end
+    end
+
+    it "blocks in Claude Code's protocol: exit 2 with the reason on stderr, for every hook" do
+      allow(RailsAgentHarness::Deadline).to receive(:for).and_return(RailsAgentHarness::Deadline.new(0.3))
+      reader = instance_double(IO)
+      allow(reader).to receive(:read) { sleep 30 }
+      {"pre-tool-use" => " and the call is blocked", "pre-shell" => " and the call is blocked", "post-tool-use" => "", "stop" => ""}.each do |event, blocked|
+        out = StringIO.new
+        err = StringIO.new
+        terminated = []
+        status = RailsAgentHarness::CLI.start(["hook", event], root: @root, stdin: reader, stdout: out, stderr: err, terminate: ->(code) { terminated << code and code })
+
+        expect([status, terminated, out.string]).to eq([2, [2], ""])
+        expect(err.string).to eq("agent-check: the #{event} hook did not finish within 0.3s, so nothing was checked#{blocked}. " \
+          "Run bin/agent-check yourself to see what is slow, then try again.\n")
+      end
+    end
+
+    it "denies when the deadline itself can't be worked out" do
+      allow(RailsAgentHarness::Deadline).to receive(:for).and_raise(RailsAgentHarness::Error, "no timeout known")
+
+      result = invoke("cursor", "gate", {"tool_name" => "Shell", "tool_input" => {"command" => "ls"}})
+      expect(result).to include("permission" => "deny", "agent_message" => a_string_including("the gate guard could not run (RailsAgentHarness::Error: no timeout known)"))
+
+      err = StringIO.new
+      expect(RailsAgentHarness::CLI.start(["hook", "pre-shell"], root: @root, stdin: StringIO.new("{}"), stdout: StringIO.new, stderr: err)).to eq(2)
+      expect(err.string).to include("blocked because the pre-shell guard could not run (RailsAgentHarness::Error: no timeout known)")
+    end
+
+    it "gives one answer when the hook's stderr can't be written to" do
+      closed = instance_double(IO)
+      %i[print puts flush].each { |write| allow(closed).to receive(write).and_raise(IOError, "closed stream") }
+      allow(RailsAgentHarness::Deadline).to receive(:for).and_return(RailsAgentHarness::Deadline.new(0.3, grace: 0))
+      allow_any_instance_of(RailsAgentHarness::PullRequestGate).to receive(:check) { sleep 30 }
+      out = StringIO.new
+      payload = JSON.generate("tool_name" => "Shell", "tool_input" => {"command" => "git push"})
+      status = RailsAgentHarness::CLI.start(["client-hook", "cursor", "gate"], root: @root, stdin: StringIO.new(payload), stdout: out, stderr: closed, terminate: ->(code) { code })
+      expect([status, out.string.lines.size, JSON.parse(out.string)["permission"]]).to eq([0, 1, "deny"])
+
+      reader = instance_double(IO)
+      allow(reader).to receive(:read) { sleep 30 }
+      status = RailsAgentHarness::CLI.start(["hook", "pre-shell"], root: @root, stdin: reader, stdout: StringIO.new, stderr: closed, terminate: ->(code) { code })
+      expect(status).to eq(2), "Claude Code still gets the blocking status"
+
+      allow(RailsAgentHarness::Deadline).to receive(:for).and_call_original
+      out = StringIO.new
+      FileUtils.mkdir_p(File.join(@root, "app/models"))
+      File.write(File.join(@root, "app/models/post.rb"), "x\n")
+      allow(RailsAgentHarness::CLI).to receive(:start).and_call_original
+      allow(RailsAgentHarness::CLI).to receive(:start).with(array_including("--files"), any_args) { |*, stdout:, **| stdout.puts("lint failed") || 1 }
+
+      status = RailsAgentHarness::CLI.start(["client-hook", "cursor", "post"], root: @root, stdin: StringIO.new(JSON.generate("file_path" => "app/models/post.rb")), stdout: out, stderr: closed)
+      expect([status, out.string]).to eq([0, "{}\n"])
+    end
+
+    it "passes the answer through untouched when the hook finishes in time" do
+      expect(invoke("cursor", "gate", {"tool_name" => "Shell", "tool_input" => {"command" => "ls"}})).to eq("permission" => "allow")
+      expect(@out.string).to eq(%({"permission":"allow"}\n))
     end
   end
 

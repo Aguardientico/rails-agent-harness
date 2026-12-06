@@ -13,7 +13,7 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
 
   attr_reader :root
 
-  let(:runner) { AgentCheckHelper::FakeRunner.new }
+  let(:runner) { AgentCheckHelper::FakeRunner.new(output: "Finished in 0.5 seconds\n1 example, 0 failures\n") }
   let(:config) { load_config(root) }
   let(:flow) do
     {
@@ -42,13 +42,19 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
     expect(result).to have_attributes(status: :fail, summary: "1 missing flow test")
   end
 
-  it "skips without a test framework or a configured command" do
+  it "fails when a flow is affected and there is nothing to run its tests with" do
     write_map(flow)
     touch(root, "spec/system/sign_in_spec.rb")
+    profile = build_profile(test_framework: :none)
 
-    expect(check(["app/views/sessions/new.html.erb"], profile: build_profile(test_framework: :none)))
-      .to have_attributes(status: :skip, summary: "no test framework detected")
+    expect(check(["app/views/sessions/new.html.erb"], profile: profile)).to have_attributes(
+      status: :fail, summary: "no test framework detected to run 1 flow (sign-in); install RSpec or Minitest, or set checks.flows.command in config/agent_harness.yml"
+    )
+    expect(check(["app/models/user.rb"], profile: profile)).to have_attributes(status: :skip, summary: "no flow affected")
     expect(runner.calls).to be_empty
+
+    config = load_config(root, "checks:\n  flows:\n    command: bin/flow-tests\n")
+    expect(check(["app/views/sessions/new.html.erb"], profile: profile, config: config).status).to eq(:pass)
   end
 
   it "skips before reading the map when disabled" do
@@ -108,16 +114,16 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
     expect(runner.calls).to be_empty
   end
 
-  it "runs affected flow tests once in map order using bundle exec rspec" do
+  it "runs each affected flow test once, on its own, in map order using bundle exec rspec" do
     second = flow.merge("id" => "register", "paths" => ["app/views/users"], "tests" => %w[spec/system/register_spec.rb spec/system/sign_in_spec.rb])
     write_map(flow, second)
     touch(root, "spec/system/sign_in_spec.rb")
     touch(root, "spec/system/register_spec.rb")
 
     expect(check(%w[app/views/users/new.html.erb app/views/sessions/new.html.erb config/routes.rb])).to have_attributes(
-      status: :pass, summary: "2 flows (sign-in, register), 2 test files"
+      status: :pass, summary: "2 flows (sign-in, register), 2 test files, 2 examples ran"
     )
-    expect(runner.calls).to eq([%w[bundle exec rspec spec/system/sign_in_spec.rb spec/system/register_spec.rb]])
+    expect(runner.calls).to eq([%w[bundle exec rspec spec/system/sign_in_spec.rb], %w[bundle exec rspec spec/system/register_spec.rb]])
   end
 
   it "runs a flow when its test itself changes and prefers executable bin/rspec" do
@@ -126,7 +132,7 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
     touch(root, file)
     touch(root, "bin/rspec", executable: true)
 
-    expect(check([file])).to have_attributes(status: :pass, summary: "1 flow (sign-in), 1 test file")
+    expect(check([file])).to have_attributes(status: :pass, summary: "1 flow (sign-in), 1 test file, 1 example ran")
     expect(runner.calls).to eq([["bin/rspec", file]])
   end
 
@@ -165,7 +171,7 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
     runner = AgentCheckHelper::FakeRunner.new(output: "Failed examples:\n\n  #{failure}\n", exit_status: 1)
 
     expect(check([file], runner: runner)).to have_attributes(
-      status: :fail, summary: "1 failure", details: [failure]
+      status: :fail, summary: "1 problem", details: [failure]
     )
   end
 
@@ -187,7 +193,7 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
     runner = AgentCheckHelper::FakeRunner.new(output: output, exit_status: 1)
 
     expect(check([file], runner: runner, profile: build_profile(test_framework: :minitest))).to have_attributes(
-      status: :fail, summary: "2 failures",
+      status: :fail, summary: "2 problems",
       details: ["Failure: SignInTest#test_signs_in [#{file}:5]", "Error: SignInTest#test_invalid_password [#{file}:10]"]
     )
     expect(runner.calls).to eq([["bin/rails", "test", file]])
@@ -201,7 +207,121 @@ RSpec.describe RailsAgentHarness::Checks::Flows do
     config = load_config(root, "max_output_lines: 1\n")
 
     expect(check([file], runner: runner, config: config)).to have_attributes(
-      status: :fail, summary: "exit status 2", details: ["could not load tests"]
+      status: :fail, summary: "2 problems", details: ["#{file}: exit status 2", "could not load tests"]
     )
+  end
+
+  describe "proof that an example ran" do
+    # One canned result per test file, in the order the files run.
+    def sequence(*outputs)
+      results = outputs.map { |output, status| RailsAgentHarness::CommandRunner::Result.new(output: output, exit_status: status || 0, duration: 0.01) }
+      runner = AgentCheckHelper::FakeRunner.new
+      allow(runner).to receive(:call) { results.shift }
+      runner
+    end
+
+    def flow_check(output, file: "spec/system/sign_in_spec.rb", profile: build_profile)
+      write_map(flow.merge("tests" => [file]))
+      touch(root, file)
+      check([file], runner: AgentCheckHelper::FakeRunner.new(output: output), profile: profile)
+    end
+
+    it "fails an RSpec run that exits 0 without running an example" do
+      file = "spec/system/sign_in_spec.rb"
+
+      expect(flow_check("Finished in 0.1 seconds\n0 examples, 0 failures\n")).to have_attributes(
+        status: :fail, summary: "1 problem",
+        details: ["#{file}: no example ran (it has no examples, or all were filtered out); a flow test must run at least one example"]
+      )
+      expect(flow_check("All examples were filtered out\n\n0 examples, 0 failures\n").status).to eq(:fail)
+      expect(flow_check("**\n\n2 examples, 0 failures, 2 pending\n")).to have_attributes(
+        status: :fail, details: ["#{file}: no example ran (2 examples skipped or pending); a flow test must run at least one example"]
+      )
+      expect(flow_check("1 example, 0 failures, 1 pending\n").status).to eq(:fail)
+      expect(flow_check(".*\n\n2 examples, 0 failures, 1 pending\n")).to have_attributes(status: :pass, summary: "1 flow (sign-in), 1 test file, 1 example ran")
+      expect(flow_check("\e[32m3 examples, 0 failures\e[0m\n")).to have_attributes(status: :pass, summary: "1 flow (sign-in), 1 test file, 3 examples ran")
+    end
+
+    it "fails a Minitest run that exits 0 without running a test" do
+      file = "test/system/sign_in_test.rb"
+      minitest = build_profile(test_framework: :minitest)
+
+      expect(flow_check("0 runs, 0 assertions, 0 failures, 0 errors, 0 skips\n", file: file, profile: minitest)).to have_attributes(
+        status: :fail, details: ["#{file}: no example ran (it has no examples, or all were filtered out); a flow test must run at least one example"]
+      )
+      expect(flow_check("S\n\n1 runs, 0 assertions, 0 failures, 0 errors, 1 skips\n", file: file, profile: minitest)).to have_attributes(
+        status: :fail, details: ["#{file}: no example ran (1 example skipped or pending); a flow test must run at least one example"]
+      )
+      expect(flow_check("2 runs, 3 assertions, 0 failures, 0 errors, 1 skips\n", file: file, profile: minitest))
+        .to have_attributes(status: :pass, summary: "1 flow (sign-in), 1 test file, 1 example ran")
+      expect(flow_check("Finished in 0.1s\n4 tests, 9 assertions, 0 failures, 0 errors, 0 skips\n", file: file, profile: minitest).summary).to end_with("4 examples ran")
+    end
+
+    it "fails when the output has no summary to count from, whatever the exit status says" do
+      file = "spec/system/sign_in_spec.rb"
+
+      ["", "ok\n", "all good: 12 examples\n"].each do |output|
+        expect(flow_check(output)).to have_attributes(
+          status: :fail, details: ["#{file}: the test command printed no RSpec or Minitest summary, so nothing shows that an example ran; make it print one"]
+        )
+      end
+    end
+
+    it "counts only a whole summary line, colours aside, or the summary of RSpec's JSON formatter" do
+      file = "spec/system/sign_in_spec.rb"
+      nothing = ["#{file}: no example ran (it has no examples, or all were filtered out); a flow test must run at least one example"]
+
+      expect(flow_check("log: 1 example, 0 failures so far\n\n0 examples, 0 failures\n")).to have_attributes(status: :fail, details: nothing)
+      expect(flow_check("DEBUG 3 runs, 3 assertions, 0 failures, 0 errors, 0 skips (cached)\n0 examples, 0 failures\n")).to have_attributes(status: :fail, details: nothing)
+      expect(flow_check("2 examples, 0 failures, \e[33m2 pending\e[0m\n")).to have_attributes(
+        status: :fail, details: ["#{file}: no example ran (2 examples skipped or pending); a flow test must run at least one example"]
+      )
+      expect(flow_check("1 example, 0 failures  \r\n").status).to eq(:pass)
+      expect(flow_check("0 examples, 0 failures, 1 error occurred outside of examples\n").status).to eq(:fail)
+      json = ->(examples, pending) { %({"examples":[],"summary":{"duration":0.1,"example_count":#{examples},"failure_count":0,"pending_count":#{pending},"errors_outside_of_examples_count":0},"summary_line":"x"}) }
+      expect(flow_check(json.call(2, 1))).to have_attributes(status: :pass, summary: "1 flow (sign-in), 1 test file, 1 example ran")
+      expect(flow_check(json.call(1, 1)).status).to eq(:fail)
+      expect(flow_check(json.call(0, 0))).to have_attributes(status: :fail, details: nothing)
+    end
+
+    it "counts from the command's stdout only" do
+      write_map(flow)
+      touch(root, "spec/system/sign_in_spec.rb")
+      runner = AgentCheckHelper::FakeRunner.new(output: "0 examples, 0 failures\n", stderr: "last run: 5 examples, 0 failures\n")
+
+      expect(check(["spec/system/sign_in_spec.rb"], runner: runner).status).to eq(:fail)
+      expect(runner.options).to eq([{separate_stderr: true}])
+    end
+
+    it "takes the fullest summary of a run split over several processes" do
+      expect(flow_check("0 examples, 0 failures\n3 examples, 0 failures, 1 pending\n\n3 examples, 0 failures, 1 pending\n").summary).to end_with("2 examples ran")
+    end
+
+    it "requires it of every test file, so one flow that runs can't cover for another that doesn't" do
+      second = flow.merge("id" => "register", "paths" => ["app/views/users"], "tests" => ["spec/system/register_spec.rb"])
+      write_map(flow, second)
+      touch(root, "spec/system/sign_in_spec.rb")
+      touch(root, "spec/system/register_spec.rb")
+      runner = sequence(["5 examples, 0 failures\n"], ["0 examples, 0 failures\n"])
+
+      expect(check(%w[app/views/users/new.html.erb app/views/sessions/new.html.erb], runner: runner)).to have_attributes(
+        status: :fail, summary: "1 problem",
+        details: ["spec/system/register_spec.rb: no example ran (it has no examples, or all were filtered out); a flow test must run at least one example"]
+      )
+    end
+
+    it "reports failing files and files that ran nothing together" do
+      second = flow.merge("id" => "register", "paths" => ["app/views/users"], "tests" => ["spec/system/register_spec.rb"])
+      write_map(flow, second)
+      touch(root, "spec/system/sign_in_spec.rb")
+      touch(root, "spec/system/register_spec.rb")
+      failure = "rspec ./spec/system/sign_in_spec.rb:5 # Visitor signs in"
+      runner = sequence(["#{failure}\n1 example, 1 failure\n", 1], ["1 example, 0 failures, 1 pending\n"])
+
+      expect(check(%w[app/views/users/new.html.erb app/views/sessions/new.html.erb], runner: runner)).to have_attributes(
+        status: :fail, summary: "2 problems",
+        details: [failure, "spec/system/register_spec.rb: no example ran (1 example skipped or pending); a flow test must run at least one example"]
+      )
+    end
   end
 end

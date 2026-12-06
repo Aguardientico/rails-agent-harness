@@ -19,7 +19,15 @@ Use `rails-verify` and the verification rules in your client's instructions.
 `bin/agent-check review-context [--base BRANCH]` takes `base_branch` from
 `config/agent_harness.yml` by default. It reads `REVIEW.md` at the tip of the
 local base ref if Git can find a merge base with it, then tries `origin/<base>`.
-If neither yields a merge base, it asks a human to confirm the rules. If the
+If neither yields a merge base, it asks a human to confirm the rules and says
+why: neither ref exists, or they share no history with `HEAD`. Those are the
+only two answers read as "no base". Each ref is first resolved to a commit; a
+name that exists and isn't a commit git can read (a ref to a missing object, a
+corrupt ref file, a tree), a `git` that exits with anything other than a silent
+status 1, is killed or can't be started, raises an error instead. The same rule
+holds for `bin/agent-check`, `verify`, `stamp` and the publishing gate. With
+`--files`, only a directory that is in no git repository at all falls back to
+treating the given files as added. If the
 selected ref has no `REVIEW.md`, it reports that.
 The working copy is never used. Changes to the policy apply after they merge.
 
@@ -101,13 +109,24 @@ alone: if it drives headless Chrome, so do the flow tests. System tests need the
 skipped. The generator stops, without writing anything, when `Gemfile.lock` has
 no `capybara`, or when an RSpec app has no `spec/rails_helper.rb` (run
 `bin/rails generate rspec:install`). The packaged-gem smoke test runs both
-skeletons in a fresh Rails 8.1 app: each must fail on its own message, then pass
-through `bin/agent-check verify` once written.
+skeletons in a fresh Rails 8.1 app: each must fail on its own message, pass
+through `bin/agent-check verify` once written with a count of examples that ran,
+and fail the `flows` check again when its example is removed (the test command
+still exits 0).
 
 `flows` matches changed and deleted paths, and paths that changed type (a file
 replaced by a symlink), against `paths` or `tests`. It fails
-if any test file in an affected flow is missing and otherwise runs the unique
-test paths. If no flow matches, it skips and reports the number of existing
+if any test file in an affected flow is missing and otherwise runs each unique
+test path on its own, so every file has to prove it ran something. A run that
+exits 0 only counts when the RSpec summary (`N examples, 0 failures[, P pending]`)
+or the Minitest summary (`N runs, ..., S skips`) in its output shows at least one
+example that was not skipped or pending. No examples, all of them skipped,
+pending or filtered out, or no summary at all (a custom command that prints
+none) fail the check, and the passing summary reports how many examples ran.
+The count is that of the whole run, so a `checks.flows.command` must run only the
+file appended to it: a command that names other test files of its own would let
+their examples count for an empty flow test. An
+affected flow with no test framework and no command to run it fails too. If no flow matches, it skips and reports the number of existing
 unmapped user-facing files when applicable. `checks.flows.command`, else
 `checks.tests.command`, overrides the detected test runner, with the selected
 test paths appended.
@@ -125,7 +144,20 @@ declarations of `rspec-retry` or `minitest-retry`. `retry:` elsewhere, such as
 `sidekiq_options retry: 5` or `have_attributes(retry: 3)`, is not flagged. The
 arguments are followed by tokens, not parsed: a `retry:` option of a method
 called among an example's arguments is flagged too, and a block passed inside
-them ends the search. A
+them ends the search.
+
+Tests that a change stops from running are flagged the same way, on the added
+line: calls to `skip` and `pending` at the start of a statement (RSpec and
+Minitest); `xit`, `xspecify`, `xexample`, `xscenario`, `xdescribe`, `xcontext`
+and `xfeature`; an example (`it`, `specify`, `scenario`, and `example` with a single argument)
+with a description and no block, which RSpec reports as pending (on any line of
+its declaration); `skip`, `pending` and
+`focus` metadata on an example or group (`:skip`, `skip: "why"`,
+`:focus => true`; `false` and `nil` switch it off); `fit`, `fdescribe` and the
+other `f` forms; and a bare `focus` (minitest-focus). Focus counts because it
+keeps every other test from running. Names that only look alike are left alone:
+methods on another object, local variables, hash keys nested in an argument,
+FactoryBot attributes such as `pending { true }`, strings and comments. A
 test file that can't be tokenized (an unknown `# encoding:`) is reported as a
 problem. Use Capybara waits, `travel_to`, `perform_enqueued_jobs` and
 stubbed HTTP. Give tests their own data.
@@ -192,8 +224,12 @@ If fingerprints before and after the checks differ, `verify` exits 1 and keeps
 any previous record. Edits reverted before the final snapshot can go undetected.
 
 A run on the base branch itself, or without a resolvable base, prints a warning
-and records `base_resolved` and `on_base`; `stamp` and the gate reject that
-evidence because it compared nothing. Verify on a branch made from the base.
+that says which (and why the base didn't resolve) and records `base_resolved`
+and `on_base`; `stamp` and the gate reject that evidence because it compared
+nothing. Verify on a branch made from the base. Evidence whose base branch has
+stopped resolving since the verify is rejected as well. A git failure is not
+"no base": it stops `verify` before any evidence is written, and it stops the
+count of failed rounds from being reset when the branch list can't be read.
 
 A recorded failure prints `failed round N of 3`. A pass resets that branch's
 count, and switching branches preserves each branch's count. The CLI prints

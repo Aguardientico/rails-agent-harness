@@ -66,6 +66,10 @@ hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla
 2. Consulta `config/agent_harness_features.yml`, el mapa de flujos de usuario.
    Si falta un flujo, `bin/rails g agent_harness:flow checkout --as customer --goal "Paga y ve el recibo"`
    añade la entrada y una prueba de sistema que falla hasta que la completes.
+   Vaciarla, saltarla o dejarla fuera con un filtro no la hace pasar: `flows`
+   ejecuta cada archivo de prueba por separado y exige que al menos un ejemplo
+   se haya ejecutado (falla sin ejemplos, con todos en `skip` o `pending`, o si
+   la salida no trae el resumen de RSpec o Minitest).
    Las apps nuevas de Rails 8.1 (desde 8.1.2) ya no traen `test/application_system_test_case.rb`:
    en una app con Minitest el generador lo crea con `driven_by :rack_test` si
    falta (si existe, no lo toca). Las pruebas de sistema necesitan la gema `capybara`.
@@ -75,7 +79,13 @@ hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla
    y las pruebas de los flujos afectados (`flows`). Guarda los resultados y una
    huella del cambio en `tmp/agent_harness/verification.json`. Verifica en una
    rama creada desde la base: la evidencia registrada en la propia rama base, o
-   sin encontrarla, no compara nada y el control de publicación la rechaza. Si cambias archivos
+   sin encontrarla, no compara nada y el control de publicación la rechaza.
+   «Sin encontrarla» significa que git respondió que no existen `<base>` ni
+   `origin/<base>`, o que no comparten historia con `HEAD`; el aviso dice cuál.
+   Si git falla por otro motivo (una referencia a un objeto que falta, un
+   repositorio dañado, git ausente o interrumpido), es un error que detiene
+   `agent-check`, `verify`, `stamp`, `review-context` y el control; nunca se
+   interpreta como una rama que falta. Si cambias archivos
    después, vuelve a verificar antes de crear el commit. `bin/agent-check stamp`
    genera una línea opcional `Verified-by` para el mensaje del commit.
 4. Los hooks de la tabla controlan `git push` y `gh pr create` (o `gh pr new`),
@@ -90,19 +100,37 @@ hooks. No se instala un servidor MCP: ofrecer una herramienta no obliga a usarla
    una barrera de seguridad.
    Si el control no puede inspeccionar una publicación (configuración rota, `git` que
    falla, evidencia ilegible o entrada del hook que no puede leer), la deniega e
-   indica el motivo; nunca la deja pasar. Un hook que no llega a arrancar o agota su
-   tiempo sigue la política del cliente, que el harness no puede cambiar: Copilot
-   deniega la herramienta si un hook previo termina con error; otros clientes pueden
-   dejarla pasar. `guards.pull_request.enabled: false` lo desactiva.
-   CI sigue siendo la barrera para fusionar. En Cursor, el control de shell
-   coincide con la página de hooks a la que redirige su URL de documentación,
-   pero no se ha ejecutado en una sesión real: considéralo experimental.
+   indica el motivo; nunca la deja pasar. Los hooks tienen su propio plazo, porque
+   lo que hace cada cliente cuando un hook agota su tiempo depende del cliente (la
+   mayoría deja pasar la herramienta): cada hook responde antes del tiempo límite
+   de su cliente, que lee de la configuración del cliente en la app (o usa el del
+   instalador si no lo encuentra), con un margen del 20 %, entre 2 y 15 segundos (la
+   mitad del tiempo límite si este es menor de 4 segundos), contado desde que
+   arranca el proceso. Al vencer el plazo detiene los
+   subprocesos que inició y responde él mismo: los controles previos deniegan la
+   herramienta y los hooks posteriores y de `stop` informan de que no se comprobó
+   nada. Un hook que no llega a arrancar (sin Ruby, bundle roto) sigue la política
+   del cliente: Cursor bloquea la herramienta porque el instalador pone
+   `failClosed: true` en sus dos hooks `preToolUse` (`verify-install` avisa si se
+   quita, y reinstalar lo añade a los hooks antiguos conservando tus tiempos);
+   Copilot la deniega si un hook previo termina con error; otros clientes pueden
+   dejarla pasar. `guards.pull_request.enabled: false` desactiva el control.
+   CI sigue siendo la barrera para fusionar. Los hooks de Cursor siguen la
+   referencia de hooks a la que redirige su URL de documentación (leída el
+   2026-12-06) y la suite ejecuta los comandos instalados de Cursor contra las
+   reglas de esa referencia para cada fallo (entrada inválida, configuración
+   rota, git roto, bloqueo, caída, hook que no arranca); no se han ejecutado
+   dentro de la aplicación Cursor.
 
 Tras tres rondas fallidas, detente y pide ayuda a una persona. Informa de los
 comandos, sus resultados, los flujos probados y lo que quedó por verificar.
 Corrige la causa de las pruebas intermitentes o retíralas y explica el motivo
 en el commit. `test_hygiene` detecta patrones de `sleep` y reintentos añadidos a
-pruebas, así como las gemas de reintento en `Gemfile`. Evita modificar reglas,
+pruebas, así como las gemas de reintento en `Gemfile`, y las pruebas que un
+cambio deja sin ejecutar: `skip` y `pending` (llamadas o metadatos), `xit`,
+`xdescribe` y las demás formas con `x`, un ejemplo sin cuerpo y el foco (`fit`,
+`fdescribe`, `focus: true`, `:focus`, minitest-focus), que impide que se ejecute
+el resto de la suite. Evita modificar reglas,
 aserciones, configuración, hooks o CI para que pase el cambio. Si se detecta el
 mismo tipo de fallo dos veces, propón una regla breve y fechada en `REVIEW.md`.
 Revisa la lista cada trimestre o cuando supere unas 20 reglas. Retira las que
@@ -131,6 +159,7 @@ La suite prueba contratos de entrada/salida documentados y la instalación desde
 la gema empaquetada. Esa prueba de humo también ejecuta la verificación y las
 pruebas de flujo generadas con Minitest y con RSpec en una app nueva de Rails 8.1. Cada
 verificación de un cambio de flujo debe ejecutar allí RuboCop, Brakeman, tests, boot y flows
-(ninguno omitido) con el código de salida esperado. No se afirma una certificación con sesiones autenticadas de
+(ninguno omitido) con el código de salida esperado, informar de cuántos ejemplos se
+ejecutaron y hacer fallar `flows` cuando la prueba del flujo se queda sin ejemplos. No se afirma una certificación con sesiones autenticadas de
 todos los clientes. Consulta [fuentes oficiales y límites](docs/agent-clients.md),
 el [README en inglés](README.md) y su configuración detallada.

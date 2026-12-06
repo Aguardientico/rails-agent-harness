@@ -3,7 +3,6 @@
 require "digest"
 require "fileutils"
 require "json"
-require "open3"
 require "time"
 require "rails_agent_harness"
 require "rails_agent_harness/changed_files"
@@ -60,10 +59,11 @@ module RailsAgentHarness
     # the running streaks of branches that still exist, so it doesn't grow with every branch.
     def write(report:, fingerprint:, changes:, base_branch:)
       previous = self.class.load(@root) || {}
-      branch = git("symbolic-ref", "--short", "HEAD") || git("rev-parse", "HEAD")
+      head = Git.commit(@root, "HEAD")
+      branch = Git.ask(@root, "symbolic-ref", "--quiet", "--short", "HEAD") || head
       streaks = previous["failed_rounds_by_branch"].is_a?(Hash) ? previous["failed_rounds_by_branch"] : {}
       rounds = report.failed? ? streaks[branch].to_i + 1 : 0
-      branches = git("for-each-ref", "--format=%(refname:short)%0a%(refname:lstrip=2)", "refs/heads").to_s.lines.map(&:chomp)
+      branches = Git.run(@root, "for-each-ref", "--format=%(refname:short)%0a%(refname:lstrip=2)", "refs/heads", complete: true).lines.map(&:chomp)
       streaks = streaks.select { |name, count| count.is_a?(Integer) && count.positive? && branches.include?(name) }
       streaks = streaks.except(branch.to_s).merge(rounds.positive? ? {branch.to_s => rounds} : {})
       record = {
@@ -76,7 +76,7 @@ module RailsAgentHarness
         "on_base" => on_base?(changes),
         "merge_base" => changes.merge_base,
         "branch" => branch,
-        "head" => git("rev-parse", "HEAD"),
+        "head" => head,
         "verified_at" => Time.now.utc.iso8601,
         "failed_rounds" => rounds,
         "failed_rounds_by_branch" => streaks,
@@ -105,7 +105,11 @@ module RailsAgentHarness
       end
 
       base = record["base_branch"].is_a?(String) ? record["base_branch"] : default_base
-      if record["fingerprint"] != self.class.fingerprint(@root, ChangedFiles.new(@root, base_branch: base))
+      changes = ChangedFiles.new(@root, base_branch: base)
+      unless changes.base_found?
+        return Status.new(ok: false, message: "#{base} no longer resolves (#{changes.base_problem}), so the change can't be compared with what bin/agent-check verify checked")
+      end
+      if record["fingerprint"] != self.class.fingerprint(@root, changes)
         return Status.new(ok: false, message: "files changed after the last bin/agent-check verify; run it again")
       end
 
@@ -129,15 +133,8 @@ module RailsAgentHarness
       ref = changes.base_ref
       return false unless ref
 
-      current = git("symbolic-ref", "-q", "HEAD")
-      !current.nil? && git("rev-parse", "--symbolic-full-name", ref) == current
-    end
-
-    def git(*args)
-      output, status = Open3.capture2e("git", *args, chdir: @root)
-      status.success? ? RailsAgentHarness.utf8(output).strip : nil
-    rescue SystemCallError
-      nil
+      current = Git.ask(@root, "symbolic-ref", "--quiet", "HEAD")
+      !current.nil? && Git.run(@root, "rev-parse", "--symbolic-full-name", ref).strip == current
     end
   end
 end

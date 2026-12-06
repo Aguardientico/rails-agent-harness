@@ -116,8 +116,28 @@ RSpec.describe RailsAgentHarness::PullRequestGate do
       end
 
       Dir.mktmpdir("agent_harness_no_repo") do |root|
-        expect(gate(root).check("git push")).to include("the gate could not check this change (git diff failed:")
+        expect(gate(root).check("git push")).to include("the gate could not check this change (#{root} is not a git repository")
         expect(gate(File.join(root, "missing")).check("git push")).to include("the gate could not check this change (")
+      end
+    end
+
+    it "blocks a push when git fails or the base branch is gone after a passing verify, saying which" do
+      with_git_repo(".gitignore" => "/tmp/\n") do |root|
+        git(root, "checkout", "-q", "-b", "feature")
+        touch(root, "app/models/post.rb", "class Post\nend\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "post")
+        expect(verified(root)).to eq(0)
+        expect(gate(root).check("git push")).to be_nil
+
+        main = File.join(root, ".git/refs/heads/main")
+        sha = File.read(main)
+        File.write(main, "#{"1" * 40}\n")
+        expect(gate(root).check("git push")).to include("the gate could not check this change (git: main exists but is not a commit git can read")
+
+        File.write(main, sha)
+        git(root, "branch", "-q", "-D", "main")
+        expect(gate(root).check("git push")).to include("Not publishing yet: main no longer resolves (neither main nor origin/main exists)")
       end
     end
 

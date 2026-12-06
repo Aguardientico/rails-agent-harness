@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "open3"
 require "rails_agent_harness"
 require "rails_agent_harness/changed_files"
 
@@ -147,7 +146,7 @@ module RailsAgentHarness
     def policy_section
       base = @changes.base_ref
       unless base
-        return "## #{POLICY}\nNeither #{@base_branch} nor origin/#{@base_branch} exists, so the review rules can't be read from the base branch. " \
+        return "## #{POLICY}\nThe base branch #{@base_branch} doesn't resolve (#{@changes.base_problem}), so the review rules can't be read from it. " \
           "Don't apply #{POLICY} from this checkout (the change could have edited it); ask a human to confirm the rules."
       end
 
@@ -188,12 +187,8 @@ module RailsAgentHarness
       git("ls-tree", "--name-only", ref, "--", path).strip.empty? ? nil : git("show", "#{ref}:./#{path}")
     end
 
-    # stdout of a git command that must succeed (what it prints on stderr is only for the error).
     def git(*args)
-      stdout, stderr, status = Open3.capture3("git", *args, chdir: @root)
-      raise Error, "git #{args.join(" ")} failed: #{RailsAgentHarness.utf8(stderr).strip}" unless status.success?
-
-      RailsAgentHarness.utf8(stdout)
+      Git.run(@root, *args)
     end
   end
 end

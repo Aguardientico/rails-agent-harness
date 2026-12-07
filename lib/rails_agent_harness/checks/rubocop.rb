@@ -32,11 +32,8 @@ module RailsAgentHarness
       end
 
       def command
-        return configured_command if configured_command
-        return ["bin/rubocop"] if executable?("bin/rubocop")
-        return %w[bundle exec standardrb] if profile.standard? && !File.exist?(File.join(root, ".rubocop.yml"))
-
-        %w[bundle exec rubocop]
+        standard = profile.standard? && !File.exist?(File.join(root, ".rubocop.yml"))
+        tool_command("bin/rubocop", standard ? %w[bundle exec standardrb] : %w[bundle exec rubocop])
       end
 
       # The offense line with its path made root-relative (the emacs formatter prints

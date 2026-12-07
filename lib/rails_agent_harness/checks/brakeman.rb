@@ -53,12 +53,7 @@ module RailsAgentHarness
 
       private
 
-      def command
-        return configured_command if configured_command
-        return ["bin/brakeman"] if executable?("bin/brakeman")
-
-        %w[bundle exec brakeman]
-      end
+      def command = tool_command("bin/brakeman", %w[bundle exec brakeman])
 
       # Brakeman prints the JSON report on stdout (stderr is read separately, so what it prints
       # there can't break parsing). Anything that isn't a report with its scan information and

@@ -18,7 +18,7 @@ module AgentHarness
       MARKER = /#{Regexp.escape(BEGIN_MARKER)}|#{Regexp.escape(END_MARKER)}/
 
       # Our Claude Code hook entries (a list per event). The command identifies an entry when merging.
-      CLAUDE_HOOKS = JSON.parse(File.read(File.expand_path("templates/clients.json", __dir__))).fetch("claude_hooks").freeze
+      CLAUDE_HOOKS = RailsAgentHarness::Installation.manifest.fetch("claude_hooks").freeze
 
       # .gitignore lines that already ignore the root .claude/settings.local.json. The last one is
       # what Claude Code adds to the global git excludes when it creates the file itself.
@@ -55,7 +55,7 @@ module AgentHarness
       # Gemfile.lock) or the config that stays can't be loaded: every later file depends on them.
       def create_config_file
         profile
-        if File.exist?(File.join(destination_root, RailsAgentHarness::Configuration::PATH)) && !options[:force]
+        if app_file?(RailsAgentHarness::Configuration::PATH) && !options[:force]
           say_status :exists, "#{RailsAgentHarness::Configuration::PATH} (skipped; use --force to overwrite)", :blue
         else
           template "agent_harness.yml.tt", RailsAgentHarness::Configuration::PATH
@@ -125,37 +125,26 @@ module AgentHarness
 
       def configure_clients
         instruction_paths.each { |path| upsert_marked_block(path, agents_md) }
-        unless options[:skip_client_hooks]
-          client_manifest.fetch("clients").each_value do |client|
-            merge_client_config(client.fetch("path"), client.fetch("config"))
-          end
-        end
+        hook_clients.each { |client| merge_client_config(client.fetch("path"), client.fetch("config")) }
         return if problems.any?
 
         client_manifest.fetch("owned_files").each { |path, content| write_owned_file(path, content) }
         return if options[:pretend]
 
-        files = client_manifest.fetch("owned_files").transform_values { |content| Digest::SHA256.hexdigest(content) }
-        files["bin/agent-check"] = Digest::SHA256.hexdigest(render_template("bin/agent-check.tt"))
-        unless options[:skip_skills]
-          skill_files.each { |path, content| files[path] = Digest::SHA256.hexdigest(content) }
-        end
+        owned = client_manifest.fetch("owned_files").merge("bin/agent-check" => render_template("bin/agent-check.tt"))
+        owned = owned.merge(skill_files) unless options[:skip_skills]
+        files = owned.transform_values { |content| Digest::SHA256.hexdigest(content) }
         instructions = (instruction_paths + ["AGENTS.md"]).to_h do |path|
           [path, RailsAgentHarness::Installation.instruction_digest(File.read(File.join(destination_root, path), encoding: "UTF-8"))]
         end
-        hooks = {}
-        unless options[:skip_client_hooks]
-          client_manifest.fetch("clients").each_value do |client|
-            hooks[client.fetch("path")] = client.fetch("config").fetch("hooks").transform_values { |groups| groups.flat_map { |group| client_commands(group) } }
-          end
+        hooks = hook_clients.to_h do |client|
+          [client.fetch("path"), client.fetch("config").fetch("hooks").transform_values { |groups| groups.flat_map { |group| RailsAgentHarness::Installation.commands(group) } }]
         end
         unless options[:skip_claude_hooks]
-          hooks[".claude/settings.json"] = CLAUDE_HOOKS.transform_values do |entries|
-            entries.map { |entry| entry.fetch("hooks").first.fetch("command")[%r{bin/agent-check hook [\w-]+}] }
-          end
+          hooks[".claude/settings.json"] = CLAUDE_HOOKS.transform_values { |entries| entries.map { |entry| claude_signature(entry) } }
         end
-        contents = {"version" => 1, "files" => files, "instructions" => instructions, "hooks" => hooks, "required" => ["config/agent_harness.yml"]}
-        create_file "config/agent_harness_clients.json", JSON.pretty_generate(contents) + "\n", force: true
+        contents = {"version" => 1, "files" => files, "instructions" => instructions, "hooks" => hooks, "required" => [RailsAgentHarness::Configuration::PATH]}
+        create_file RailsAgentHarness::Installation::PATH, JSON.pretty_generate(contents) + "\n", force: true
         problems.concat(RailsAgentHarness::Installation.verify(destination_root))
       end
 
@@ -186,6 +175,16 @@ module AgentHarness
 
       def client_manifest
         @client_manifest ||= JSON.parse(File.read(File.join(self.class.source_root, "clients.json")))
+      end
+
+      # The `bin/agent-check hook <event>` that identifies one of our Claude Code hook entries.
+      def claude_signature(entry)
+        entry.fetch("hooks").first.fetch("command")[%r{bin/agent-check hook [\w-]+}]
+      end
+
+      # The clients whose hook files this run manages.
+      def hook_clients
+        options[:skip_client_hooks] ? [] : client_manifest.fetch("clients").values
       end
 
       # path => rendered content, for every skill in every client skill directory.
@@ -225,11 +224,11 @@ module AgentHarness
         additions.fetch("hooks").each do |event, entries|
           hooks[event] ||= []
           entries.each do |entry|
-            commands = client_commands(entry)
+            commands = RailsAgentHarness::Installation.commands(entry)
             # The same test as verify-install: a managed command counts as installed also
             # when the app wrapped it (`exec ./bin/agent-check ...`).
             installed = hooks[event].select do |existing|
-              client_commands(existing).grep(String).any? { |command| commands.any? { |managed| command.include?(managed) } }
+              RailsAgentHarness::Installation.commands(existing).grep(String).any? { |command| commands.any? { |managed| command.include?(managed) } }
             end
             hooks[event] << entry if installed.empty?
             # A hook installed before Cursor's failClosed was used gets it; a value the app set
@@ -246,10 +245,6 @@ module AgentHarness
 
       def instruction_paths
         client_manifest.fetch("instructions") + client_manifest.fetch("optional_instructions").select { |path| app_file?(path) }
-      end
-
-      def client_commands(group)
-        RailsAgentHarness::Installation.commands(group)
       end
 
       def profile
@@ -270,9 +265,8 @@ module AgentHarness
         files = ["AGENTS.md", "config/agent_harness.yml", "bin/agent-check", ".gitignore", "REVIEW.md", RailsAgentHarness::FeatureMap::PATH]
         files << ".claude/settings.json" unless options[:skip_claude_hooks]
         files += skill_files.keys unless options[:skip_skills]
-        files += instruction_paths + ["config/agent_harness_clients.json", ".aider.agent-harness.yml"]
-        files += client_manifest.fetch("clients").values.map { |client| client.fetch("path") } unless options[:skip_client_hooks]
-        files
+        files += instruction_paths + [RailsAgentHarness::Installation::PATH, ".aider.agent-harness.yml"]
+        files + hook_clients.map { |client| client.fetch("path") }
       end
 
       # Problems reported by steps; #print_summary turns them into a non-zero exit.
@@ -362,7 +356,7 @@ module AgentHarness
 
       # Whether any hook in `groups` already runs the `bin/agent-check hook <event>` of `entry`.
       def hook_command?(groups, entry)
-        signature = entry["hooks"].first["command"][%r{bin/agent-check hook [\w-]+}]
+        signature = claude_signature(entry)
         groups.any? do |group|
           group.is_a?(Hash) && Array(group["hooks"]).any? { |hook| hook.is_a?(Hash) && hook["command"].to_s.include?(signature) }
         end

@@ -50,10 +50,7 @@ module RailsAgentHarness
 
       private
 
-      def configured_command
-        command = config.check_command(name) || config.check_command("tests")
-        command && Shellwords.split(command)
-      end
+      def configured_command = super || super("tests")
 
       def unaffected_summary(map)
         count = map.unmapped(files).size

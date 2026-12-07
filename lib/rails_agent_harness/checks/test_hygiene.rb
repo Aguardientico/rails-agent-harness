@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "ripper"
+require "rails_agent_harness/changed_files"
 
 module RailsAgentHarness
   module Checks
@@ -48,9 +49,10 @@ module RailsAgentHarness
 
           tokens = lex(file)
           lines = tokens.group_by { |token| token[0][0] }
-          metadata = retry_metadata_lines(tokens)
+          code = tokens.reject { |token| BLANK.include?(token[1]) }
+          metadata = retry_metadata_lines(code)
           added = added_lines(file).map(&:first)
-          not_run = tests_not_run(tokens).select { |span, _| added.intersect?(span.to_a) }.group_by { |span, _| span.begin }
+          not_run = tests_not_run(tokens, code).select { |span, _| added.intersect?(span.to_a) }.group_by { |span, _| span.begin }
           (added | not_run.keys).sort.flat_map do |number|
             found = added.include?(number) ? problems(lines.fetch(number, []), metadata.include?(number)) : []
             (found + not_run.fetch(number, []).map(&:last)).uniq.map { |problem| "#{file}:#{number}: #{problem}" }
@@ -66,12 +68,7 @@ module RailsAgentHarness
       private
 
       def added_lines(file)
-        return changes.added_lines(file) if changes
-
-        path = File.join(root, file)
-        return [] unless File.file?(path)
-
-        RailsAgentHarness.utf8(File.binread(path)).lines.map.with_index(1) { |line, number| [number, line.chomp] }
+        changes ? changes.added_lines(file) : ChangedFiles.numbered_lines(File.join(root, file))
       end
 
       def gemfile_problems(file)
@@ -89,8 +86,7 @@ module RailsAgentHarness
       # Lines with `retry: 2` or `:retry => 2` among the arguments of an RSpec example or group,
       # which run from its name to the block (`do`, or a `{` that isn't a hash argument) or to
       # the end of the statement, on one line or several.
-      def retry_metadata_lines(tokens)
-        code = tokens.reject { |token| BLANK.include?(token[1]) }
+      def retry_metadata_lines(code)
         inside = false
         code.each_with_index.filter_map do |((line, _), type, text), index|
           before = index.zero? ? nil : code[index - 1]
@@ -120,8 +116,7 @@ module RailsAgentHarness
       # `skip`, `pending` or `focus` metadata that isn't switched off with false or nil. `lines`
       # is the range of lines that make it so: one line, or all the lines of the declaration
       # of an example without a body.
-      def tests_not_run(tokens)
-        code = tokens.reject { |token| BLANK.include?(token[1]) }
+      def tests_not_run(tokens, code)
         first = tokens.reject { |token| token[1] == :on_sp }.group_by { |token| token[0][0] }.transform_values { |line| line.first[0] }
         found = []
         call = nil

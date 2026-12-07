@@ -223,7 +223,7 @@ module RailsAgentHarness
     end
 
     def normalize_files(files)
-      files.map { |file| relative_path(file) || file }.select do |file|
+      files.map { |file| Paths.relative(file, root) || file }.select do |file|
         File.file?(File.join(root, file)).tap { |exists| @stderr.puts "agent-check: skipping #{file}: no such file" unless exists }
       end
     end
@@ -352,7 +352,7 @@ module RailsAgentHarness
       file_path = tool_input["file_path"] if tool_input.is_a?(Hash)
       return hook_failed("post-tool-use", "no tool_input.file_path in hook input") unless file_path.is_a?(String) && !file_path.empty?
 
-      file = relative_path(file_path)
+      file = Paths.relative(file_path, root)
       return 0 unless file
       return 0 unless File.file?(File.join(root, file))
 
@@ -409,11 +409,6 @@ module RailsAgentHarness
         end
         File.expand_path(RailsAgentHarness.utf8(dir))
       end
-    end
-
-    # `path` relative to the project root, or nil when it is outside it.
-    def relative_path(path)
-      Paths.relative(path, root)
     end
   end
 end

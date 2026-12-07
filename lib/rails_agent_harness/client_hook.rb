@@ -9,6 +9,8 @@ module RailsAgentHarness
   class ClientHook
     CLIENTS = %w[codex copilot cursor gemini].freeze
     PHASES = %w[pre gate post stop].freeze
+    # The phases that guard a tool call before it runs.
+    GUARDS = %w[pre gate].freeze
     SHELL_TOOLS = %w[Bash bash powershell Shell run_shell_command].freeze
 
     def self.known?(client, phase) = CLIENTS.include?(client) && PHASES.include?(phase)
@@ -28,7 +30,7 @@ module RailsAgentHarness
       payload = JSON.parse(RailsAgentHarness.utf8(input.to_s))
       raise ArgumentError, "hook input must be an object" unless payload.is_a?(Hash)
       # Without the tool's name a guard can't tell whether the call is its business.
-      raise ArgumentError, "no tool name in hook input" if %w[pre gate].include?(phase) && !tool_name?(payload)
+      raise ArgumentError, "no tool name in hook input" if GUARDS.include?(phase) && !tool_name?(payload)
       return gate(client, payload) if phase == "gate"
       return allow_response(client, phase) if phase == "stop" && (payload["stop_hook_active"] == true || payload.fetch("loop_count", 0).to_i > 0)
       return allow_response(client, phase) if client == "cursor" && phase == "stop" && payload["status"] != "completed"
@@ -40,8 +42,7 @@ module RailsAgentHarness
       end
       return allow_response(client, phase) if message.nil? || message.empty?
 
-      @stdout.puts JSON.generate(response(client, phase, message))
-      0
+      answer(client, phase, message)
     rescue => e
       raise unless self.class.known?(client, phase)
 
@@ -53,15 +54,14 @@ module RailsAgentHarness
     # way they report a failed check.
     def timed_out(client, phase, seconds)
       limit = format("%g", seconds)
-      message = if %w[pre gate].include?(phase)
+      message = if GUARDS.include?(phase)
         "agent-check: blocked because the #{phase} guard did not answer within #{limit}s. Try again; " \
           "if it keeps happening, run bin/agent-check by hand to see what is slow."
       else
         "agent-check: the #{phase} check did not finish within #{limit}s, so this change is unchecked. " \
           "Run bin/agent-check yourself and fix what it reports."
       end
-      @stdout.puts JSON.generate(response(client, (phase == "gate") ? "pre" : phase, message))
-      0
+      answer(client, (phase == "gate") ? "pre" : phase, message)
     end
 
     # A guard that could not run never allows the tool call: before a tool runs, the client
@@ -70,13 +70,12 @@ module RailsAgentHarness
     # to stderr with a non-zero status.
     def failed(client, phase, error)
       reason = (error.is_a?(JSON::ParserError) || error.is_a?(ArgumentError)) ? "invalid hook input" : "#{error.class}: #{error.message}"
-      unless %w[pre gate].include?(phase)
+      unless GUARDS.include?(phase)
         @stderr.puts "agent-check: client hook failed: #{reason}"
         return 1
       end
 
-      @stdout.puts JSON.generate(response(client, "pre", "agent-check: blocked because the #{phase} guard could not run (#{reason}). Fix that, then try again."))
-      0
+      answer(client, "pre", "agent-check: blocked because the #{phase} guard could not run (#{reason}). Fix that, then try again.")
     end
 
     private
@@ -84,18 +83,23 @@ module RailsAgentHarness
     # A shell command that publishes the change, without fresh passing evidence, is denied with
     # the client's pre-tool response. Tools that aren't a shell are not the gate's business.
     def gate(client, payload)
-      return allow_response(client, "gate") unless SHELL_TOOLS.include?(payload["tool_name"] || payload["toolName"])
+      return allow_response(client, "gate") unless SHELL_TOOLS.include?(tool_name(payload))
 
       message = PullRequestGate.new(root: @root).check(shell_command(payload))
-      return allow_response(client, "gate") unless message
-
-      @stdout.puts JSON.generate(response(client, "pre", message))
-      0
+      message ? answer(client, "pre", message) : allow_response(client, "gate")
     end
 
+    def tool_name(payload) = payload["tool_name"] || payload["toolName"]
+
     def tool_name?(payload)
-      name = payload["tool_name"] || payload["toolName"]
+      name = tool_name(payload)
       name.is_a?(String) && !name.empty?
+    end
+
+    # Prints `message` as the client's own response for `phase`.
+    def answer(client, phase, message)
+      @stdout.puts JSON.generate(response(client, phase, message))
+      0
     end
 
     def shell_command(payload)
@@ -109,7 +113,7 @@ module RailsAgentHarness
     end
 
     def allow_response(client, phase)
-      if client == "cursor" && %w[pre gate].include?(phase)
+      if client == "cursor" && GUARDS.include?(phase)
         @stdout.puts JSON.generate("permission" => "allow")
       elsif client == "codex" && phase == "stop"
         @stdout.puts JSON.generate({})
@@ -118,7 +122,7 @@ module RailsAgentHarness
     end
 
     def edits(client, payload)
-      tool = payload["tool_name"] || payload["toolName"]
+      tool = tool_name(payload)
       tools = {"write_file" => "Write", "replace" => "Edit", "create" => "Write", "edit" => "Edit",
                "str_replace_editor" => "Edit", "Write" => "Write", "Edit" => "Edit", "Delete" => "Edit"}
       return [] unless tools.key?(tool) || tool == "apply_patch"

@@ -9,7 +9,6 @@ module RailsAgentHarness
   # the tool call through. So a hook never gets that far: it keeps its own deadline, shorter
   # than the client's, stops what it started and answers itself when the deadline passes.
   class Deadline
-    MANIFEST = Installation::MANIFEST
     CLAUDE_SETTINGS = ".claude/settings.json"
     EXPIRED = Object.new.freeze
     # The share of the client's timeout kept back to answer, and its bounds in seconds.
@@ -25,7 +24,7 @@ module RailsAgentHarness
     # gives it, else the one the installer writes, minus the margin. `started` is when the
     # process started (monotonic clock), so the time Ruby and Bundler took counts too.
     def self.for(root:, client:, signature:, started: nil)
-      manifest = JSON.parse(File.read(MANIFEST, encoding: "UTF-8"))
+      manifest = Installation.manifest
       path, defaults = if client == "claude"
         [CLAUDE_SETTINGS, manifest.fetch("claude_hooks")]
       else
@@ -34,7 +33,8 @@ module RailsAgentHarness
       timeout = client_timeout(installed_hooks(root, path, client), signature, client) || client_timeout(defaults, signature, client)
       raise Error, "no timeout known for #{signature}" unless timeout
 
-      new(budget(timeout), started: started, grace: [(timeout - budget(timeout)) / 4.0, GRACE].min)
+      seconds = budget(timeout)
+      new(seconds, started: started, grace: [(timeout - seconds) / 4.0, GRACE].min)
     end
 
     # How long a hook may run when its client waits `timeout` seconds for it.
@@ -64,10 +64,7 @@ module RailsAgentHarness
     def self.installed_hooks(root, path, client)
       files = (client == "copilot") ? Dir.glob(File.join(root.to_s, File.dirname(path), "*.json")).sort : [File.join(root.to_s, path)]
       files.each_with_object({}) do |file, hooks|
-        settings = JSON.parse(File.read(file, encoding: "UTF-8"))
-        next unless settings.is_a?(Hash) && settings["hooks"].is_a?(Hash)
-
-        settings["hooks"].each { |event, entries| hooks[event] = Array(hooks[event]) + entries if entries.is_a?(Array) }
+        Installation.client_hooks(file).each { |event, entries| hooks[event] = Array(hooks[event]) + entries if entries.is_a?(Array) }
       rescue SystemCallError, JSON::ParserError
         next
       end

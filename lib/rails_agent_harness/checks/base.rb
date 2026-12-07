@@ -58,9 +58,14 @@ module RailsAgentHarness
         config.check_enabled?(name)
       end
 
-      def configured_command
-        command = config.check_command(name)
+      def configured_command(check = name)
+        command = config.check_command(check)
         command && Shellwords.split(command)
+      end
+
+      # The configured command, else the app's binstub when it is executable, else `fallback`.
+      def tool_command(binstub, fallback)
+        configured_command || (executable?(binstub) ? [binstub] : fallback)
       end
 
       def executable?(relative)

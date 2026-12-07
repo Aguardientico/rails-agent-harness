@@ -12,6 +12,16 @@ module RailsAgentHarness
       Digest::SHA256.hexdigest(text.scan(/<!-- BEGIN rails_agent_harness -->.*?<!-- END rails_agent_harness -->/m).join("\n"))
     end
 
+    # The packaged client manifest, parsed anew on each call: callers put its entries into the
+    # settings they write.
+    def self.manifest = JSON.parse(File.read(MANIFEST, encoding: "UTF-8"))
+
+    # The `hooks` object of a client settings file, or {} when it has none.
+    def self.client_hooks(file)
+      settings = JSON.parse(File.read(file, encoding: "UTF-8"))
+      (settings.is_a?(Hash) && settings["hooks"].is_a?(Hash)) ? settings["hooks"] : {}
+    end
+
     def self.commands(group)
       return [] unless group.is_a?(Hash)
 
@@ -49,10 +59,9 @@ module RailsAgentHarness
           next
         end
         begin
-          settings = JSON.parse(File.read(File.join(root, relative), encoding: "UTF-8"))
-          hooks = settings.is_a?(Hash) ? settings["hooks"] : nil
+          hooks = client_hooks(File.join(root, relative))
           events.each do |event, signatures|
-            groups = (hooks.is_a?(Hash) && hooks[event].is_a?(Array)) ? hooks[event] : []
+            groups = hooks[event].is_a?(Array) ? hooks[event] : []
             available = groups.flat_map { |group| commands(group) }
             unless signatures.all? { |signature| available.any? { |command| command.is_a?(String) && command.include?(signature) } }
               problems << "#{relative}: missing managed #{event} hook"
@@ -72,14 +81,13 @@ module RailsAgentHarness
     # hook files this installation manages. Installations made before the option was used are
     # held to it too.
     def self.fail_open_hooks(root, managed)
-      JSON.parse(File.read(MANIFEST, encoding: "UTF-8")).fetch("clients").each_value.flat_map do |client|
+      manifest.fetch("clients").each_value.flat_map do |client|
         relative = client.fetch("path")
         next [] unless managed.key?(relative) && installed_file?(root, relative)
 
-        settings = JSON.parse(File.read(File.join(root, relative), encoding: "UTF-8"))
-        hooks = settings.is_a?(Hash) ? settings["hooks"] : nil
+        hooks = client_hooks(File.join(root, relative))
         client.fetch("config").fetch("hooks").flat_map do |event, entries|
-          installed = (hooks.is_a?(Hash) && hooks[event].is_a?(Array)) ? hooks[event].grep(Hash) : []
+          installed = hooks[event].is_a?(Array) ? hooks[event].grep(Hash) : []
           entries.select { |entry| entry["failClosed"] == true }.filter_map do |entry|
             command = entry.fetch("command")
             matching = installed.select { |hook| hook["command"].is_a?(String) && hook["command"].include?(command) }

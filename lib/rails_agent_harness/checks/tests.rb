@@ -44,11 +44,9 @@ module RailsAgentHarness
       end
 
       def command
-        return configured_command if configured_command
-        return ["bin/rails", "test"] if framework == :minitest
-        return ["bin/rspec"] if executable?("bin/rspec")
+        return configured_command || ["bin/rails", "test"] if framework == :minitest
 
-        %w[bundle exec rspec]
+        tool_command("bin/rspec", %w[bundle exec rspec])
       end
 
       def rspec_failures(output)

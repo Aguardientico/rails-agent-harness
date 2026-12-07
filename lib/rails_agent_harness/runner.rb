@@ -46,22 +46,14 @@ module RailsAgentHarness
     end
 
     def initialize(root:, config:, profile:, files:, added: nil, changes: nil, checks: Checks.default, runner: CommandRunner.new(root))
-      @root = root
-      @config = config
-      @profile = profile
-      @files = files
-      @added = added
-      @changes = changes
       @checks = checks
-      @runner = runner
+      @context = {root: root, config: config, profile: profile, files: files, runner: runner, added: added, changes: changes}
     end
 
     def call
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      results = @checks.map do |check|
-        check.new(root: @root, config: @config, profile: @profile, files: @files, runner: @runner, added: @added, changes: @changes).call
-      end
-      Report.new(results: results, files: @files, duration: Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+      results = @checks.map { |check| check.new(**@context).call }
+      Report.new(results: results, files: @context[:files], duration: Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
     end
   end
 end

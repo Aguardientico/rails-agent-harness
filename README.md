@@ -317,7 +317,8 @@ The heuristic and its known limits are documented in [`docs/migration_guard.md`]
 
 ## Compatibility
 
-- **Ruby** 3.3, 3.4 and 4.0, and **Rails** 8.1 and Rails `main` (all tested in CI as required jobs; none is allowed to fail). Only versions still maintained upstream are supported; old ones are dropped when they reach end of life. Use a patched Ruby release: Brakeman 8.1.1 and later report Ruby 3.3 before 3.3.14, 3.4 before 3.4.13 and 4.0 before 4.0.10 as vulnerable, and the `brakeman` check fails on them.
+- **Rails**: the harness tracks Rails `main` (8.2.0.alpha, unreleased) via `gem "rails", github: "rails/rails", branch: "main"`, and that is the default for development and CI. Rails 8.1 is also tested in CI.
+- **Ruby** 3.3, 3.4 and 4.0 (latest 4.0.x in CI, 4.0.10 in `.ruby-version`), all tested in CI against both Rails `main` and 8.1. Only versions still maintained upstream are supported; old ones are dropped when they reach end of life. Use a patched Ruby release: Brakeman 8.1.1 and later report Ruby 3.3 before 3.3.14, 3.4 before 3.4.13 and 4.0 before 4.0.10 as vulnerable, and the `brakeman` check fails on them.
 - RSpec or Minitest. RuboCop/Standard and Brakeman are optional: checks for tools that aren't present are skipped.
 - Known limitations: in a monorepo, install the harness in the Rails app's directory and start Claude Code there (Claude Code reads `.claude/settings.json` from the directory it starts in); and with Claude Code worktrees, the post-edit RuboCop hook skips files edited inside a worktree.
 
@@ -328,9 +329,9 @@ bundle install
 bundle exec rspec
 bundle exec standardrb
 
-# Rails main (the default is the latest 8.1.x)
-RAILS_VERSION=main bundle update --all
-RAILS_VERSION=main bundle exec rspec
+# Rails 8.1 (the default is Rails main, 8.2.0.alpha)
+RAILS_VERSION=8.1 bundle update --all
+RAILS_VERSION=8.1 bundle exec rspec
 
 # The packaged gem in a fresh Rails app. Brakeman must pass there, so run it on a patched
 # Ruby (3.3.14+, 3.4.13+ or 4.0.10+); on a vulnerable one it fails and says why

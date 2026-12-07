@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "rails_agent_harness/deadline"
+require "socket"
+require "timeout"
 
 RSpec.describe RailsAgentHarness::Deadline do
   around do |example|
@@ -84,24 +86,38 @@ RSpec.describe RailsAgentHarness::Deadline do
   end
 
   it "stops the abandoned subprocesses on #stop, within a grace that fits the client's margin" do
-    Dir.mktmpdir do |dir|
-      script = %(File.write(#{File.join(dir, "pid").dump}, Process.pid.to_s); trap("TERM") {}; sleep 60)
-      deadline = described_class.new(1.5, grace: 0.1)
-      expect(deadline.run { RailsAgentHarness::Processes.capture("ruby", "-e", script, chdir: dir) }).to equal(described_class::EXPIRED)
-      pid = File.read(File.join(dir, "pid")).to_i
-      expect(Process.kill(0, pid)).to eq(1)
+    Dir.mktmpdir("deadline-ready", "/tmp") do |dir|
+      path = File.join(dir, "ready.sock")
+      script = %(require "socket"; trap("TERM") {}; UNIXSocket.open(#{path.dump}) { |socket| socket.puts(Process.pid) }; sleep 60)
+      deadline = described_class.new(8, grace: 0.1)
 
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      deadline.stop
-      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
-      gone = 50.times.any? do
-        Process.kill(0, pid)
-        sleep 0.05
-        false
-      rescue Errno::ESRCH
-        true
+      UNIXServer.open(path) do |server|
+        runner = Thread.new do
+          deadline.run { RailsAgentHarness::Processes.capture("ruby", "-e", script, chdir: dir) }
+        end
+        pid = Timeout.timeout(15) do
+          socket = server.accept
+          Integer(socket.gets)
+        ensure
+          socket&.close
+        end
+        expect(runner.value).to equal(described_class::EXPIRED)
+        expect(Process.kill(0, pid)).to eq(1)
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        deadline.stop
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+        gone = 50.times.any? do
+          Process.kill(0, pid)
+          sleep 0.05
+          false
+        rescue Errno::ESRCH
+          true
+        end
+        expect(gone).to be(true)
       end
-      expect(gone).to be(true)
+    ensure
+      deadline&.stop
     end
     expect(described_class.for(root: @root, client: "cursor", signature: "client-hook cursor gate").instance_variable_get(:@grace)).to eq(0.5)
     touch(@root, ".cursor/hooks.json", JSON.generate("hooks" => {"preToolUse" => [{"command" => "./bin/agent-check client-hook cursor gate", "timeout" => 1}]}))

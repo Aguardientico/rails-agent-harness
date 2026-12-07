@@ -21,23 +21,30 @@ module RailsAgentHarness
     # Existing files that were added, copied, modified or renamed since the merge base,
     # plus untracked files (respecting .gitignore).
     def list
-      @list ||= existing(git_paths("diff", "--relative", "--name-only", "-z", "--diff-filter=ACMR", merge_base) + untracked)
+      @list ||= existing(diff_paths("--diff-filter=ACMR") + untracked)
     end
 
     # Files newly added since the merge base, plus untracked files.
     def added
-      @added ||= existing(git_paths("diff", "--relative", "--name-only", "-z", "--diff-filter=A", merge_base) + untracked)
+      @added ||= existing(diff_paths("--diff-filter=A") + untracked)
     end
 
     # Every path that differs from the merge base (added, copied, modified, renamed or changed
     # type) or is untracked, without filtering out symlinks or missing targets.
     def all_paths
-      @all_paths ||= (git_paths("diff", "--relative", "--name-only", "-z", "--diff-filter=ACMRT", merge_base) + untracked).uniq.sort
+      @all_paths ||= (diff_paths("--diff-filter=ACMRT") + untracked).uniq.sort
     end
 
     # Tracked files deleted since the merge base (renamed files count under their old name).
     def deleted
-      @deleted ||= git_paths("diff", "--relative", "--name-only", "-z", "--no-renames", "--diff-filter=D", merge_base).uniq.sort
+      @deleted ||= diff_paths("--no-renames", "--diff-filter=D").uniq.sort
+    end
+
+    # Every line of the file as [line number, text] pairs; none when it isn't a file.
+    def self.numbered_lines(full_path)
+      return [] unless File.file?(full_path)
+
+      RailsAgentHarness.utf8(File.binread(full_path)).lines.map.with_index(1) { |line, number| [number, line.chomp] }
     end
 
     # The lines of `path` added since the merge base, as [line number, text] pairs. Every line
@@ -45,13 +52,10 @@ module RailsAgentHarness
     def added_lines(path)
       full_path = File.join(@root, path)
       return [] unless File.file?(full_path)
-
-      if untracked.include?(path)
-        return RailsAgentHarness.utf8(File.binread(full_path)).lines.each_with_index.map { |line, index| [index + 1, line.chomp] }
-      end
+      return self.class.numbered_lines(full_path) if untracked.include?(path)
 
       number = 0
-      git_output("diff", "--relative", "--no-color", "--no-ext-diff", "-U0", merge_base, "--", path).lines.filter_map do |line|
+      Git.run(@root, "diff", "--relative", "--no-color", "--no-ext-diff", "-U0", merge_base, "--", path).lines.filter_map do |line|
         if (hunk = line[/\A@@ -\S+ \+(\d+)/, 1])
           number = hunk.to_i
           nil
@@ -126,12 +130,13 @@ module RailsAgentHarness
       paths.uniq.select { |path| File.file?(File.join(@root, path)) }.sort
     end
 
-    def git_paths(*args)
-      git_output(*args).split("\0")
+    # Paths that differ from the merge base, as `git diff --name-only` filtered by `filter`.
+    def diff_paths(*filter)
+      git_paths("diff", "--relative", "--name-only", "-z", *filter, merge_base)
     end
 
-    def git_output(*args)
-      Git.run(@root, *args)
+    def git_paths(*args)
+      Git.run(@root, *args).split("\0")
     end
   end
 end

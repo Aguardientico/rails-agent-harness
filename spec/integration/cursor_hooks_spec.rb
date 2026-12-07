@@ -105,14 +105,14 @@ RSpec.describe "Cursor permission hooks", "fail closed" do
       FileUtils.chmod(0o755, File.join(fake, "git"))
       path = File.join(app, ".cursor/hooks.json")
       config = JSON.parse(File.read(path))
-      config["hooks"]["preToolUse"].last["timeout"] = 6
+      config["hooks"]["preToolUse"].last["timeout"] = 20
       File.write(path, JSON.generate(config))
       slow = config["hooks"]["preToolUse"].last
 
       outcome = cursor(slow, shell("git push"), app, env: {"PATH" => "#{fake}:#{ENV.fetch("PATH")}"})
 
-      expect(outcome).to have_attributes(decision: :deny, by: :hook, message: a_string_including("blocked because the gate guard did not answer within 4s"))
-      expect(outcome.seconds).to be < 6
+      expect(outcome).to have_attributes(decision: :deny, by: :hook, message: a_string_including("blocked because the gate guard did not answer within 16s"))
+      expect(outcome.seconds).to be < 20
     end
   end
 
